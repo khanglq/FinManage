@@ -1,0 +1,17 @@
+{
+    "preset": "laravel",
+    "paths": [
+        "app",
+        "bootstrap",
+        "config",
+        "database",
+        "routes",
+        "tests"
+    ],
+    "exclude": [
+        "themeref",
+        "public",
+        "vendor",
+        "node_modules"
+    ]
+}

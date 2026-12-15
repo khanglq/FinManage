@@ -1,0 +1,30 @@
+import { expect, test } from '@playwright/test';
+import { loginAs } from './support.js';
+
+test('Organization owner records goal progress with scoped permission', async ({ page }) => {
+    const name = `Goal permission E2E ${Date.now()}`;
+    await loginAs(page, 'user@example.test');
+    expect((await page.goto('/goals')).status()).toBe(404);
+    const response = await page.goto('/organizations/default-organization/goals');
+    expect(response.status()).toBe(200);
+    await page.getByTestId('goal-add-action').click();
+    const form = page.getByTestId('goal-form-modal');
+    await form.locator('#goal-name').fill(name);
+    await form.locator('#goal-target').fill('10000');
+    const created = page.waitForResponse((item) => item.url().endsWith('/goals') && item.request().method() === 'POST');
+    await form.getByTestId('modal-primary-action').click();
+    expect((await created).status()).toBeLessThan(400);
+    await expect(form).toHaveCount(0);
+    const row = page.locator('.compact-list-item').filter({ hasText: name });
+    await expect(row).toHaveCount(1);
+    await row.getByRole('button', { name: /Nạp tiền|Deposit/i }).click();
+    const modal = page.getByTestId('goal-deposit-modal');
+    await modal.locator('#goal-deposit-amount').fill('2000');
+    const deposited = page.waitForResponse((item) => /\/goals\/\d+\/deposit$/.test(item.url()) && item.request().method() === 'POST');
+    await modal.getByTestId('modal-primary-action').click();
+    expect((await deposited).status()).toBeLessThan(400);
+    await expect(modal).toHaveCount(0);
+    await expect(row).toContainText('20%');
+    await page.reload();
+    await expect(page.locator('.compact-list-item').filter({ hasText: name })).toContainText('20%');
+});

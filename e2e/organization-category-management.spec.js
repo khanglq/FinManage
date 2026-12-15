@@ -1,0 +1,34 @@
+import { expect, test } from '@playwright/test';
+import { loginAs, setLanguage } from './support.js';
+
+test('Organization owner manages categories in the active scope and sees localized labels', async ({ page }) => {
+    const base = '/organizations/default-organization';
+    const category = `E2E organization category ${Date.now()}`;
+    const leaf = `E2E organization leaf ${Date.now()}`;
+    await loginAs(page, 'user@example.test');
+    await setLanguage(page, 'vi');
+    expect((await page.goto('/categories')).status()).toBe(404);
+    const response = await page.goto(`${base}/categories`);
+    expect(response.status()).toBe(200);
+    await page.getByTestId('category-add-action').click();
+    const modal = page.getByTestId('category-form-modal');
+    await expect(modal.getByText('Tên biểu tượng', { exact: true })).toBeVisible();
+    await modal.locator('#category-name').fill(category);
+    const created = page.waitForResponse((item) => item.url().endsWith(`${base}/categories`) && item.request().method() === 'POST');
+    await modal.getByTestId('modal-primary-action').click();
+    expect((await created).status()).toBeLessThan(400);
+    await expect(modal).toHaveCount(0);
+    const row = page.locator('.compact-list-item').filter({ hasText: category }).first();
+    await expect(row).toBeVisible();
+    await row.getByTestId('category-sub-add-inline').click();
+    const subModal = page.getByTestId('sub-category-form-modal');
+    await subModal.locator('#sub-category-name').fill(leaf);
+    const leafCreated = page.waitForResponse((item) => item.url().endsWith(`${base}/sub-categories`) && item.request().method() === 'POST');
+    await subModal.getByTestId('modal-primary-action').click();
+    expect((await leafCreated).status()).toBeLessThan(400);
+    await expect(subModal).toHaveCount(0);
+    await expect(row).toContainText(leaf);
+    await setLanguage(page, 'en');
+    await page.getByTestId('category-add-action').click();
+    await expect(page.getByTestId('category-form-modal').getByText('Icon name', { exact: true })).toBeVisible();
+});

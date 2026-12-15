@@ -1,0 +1,47 @@
+import { expect, test } from '@playwright/test';
+import { loginAs, setLanguage } from './support.js';
+
+test('Organization can create, edit, void and settle transactions in its scope', async ({ page }) => {
+    test.setTimeout(120000);
+    const base = '/organizations/default-organization/transactions';
+    const suffix = process.env.E2E_DELETE_FIXTURE_SUFFIX || Date.now();
+    const name = `F07 organization ${suffix}`;
+    await loginAs(page, 'user@example.test');
+    await setLanguage(page, 'vi');
+    await page.goto(base);
+    const create = async (type, transactionName) => {
+        await page.getByTestId('organization-transaction-add').click();
+        const form = page.getByTestId('organization-transaction-form');
+        await form.locator('#organization-transaction-type').selectOption(type);
+        const account = form.locator('#organization-transaction-account option').nth(1);
+        const category = form.locator('#organization-transaction-category option').nth(1);
+        await form.locator('#organization-transaction-account').selectOption(await account.getAttribute('value'));
+        await form.locator('#organization-transaction-category').selectOption(await category.getAttribute('value'));
+        await form.locator('#organization-transaction-name').fill(transactionName);
+        await form.locator('#organization-transaction-amount').fill('1000');
+        await form.locator('#organization-transaction-date').fill('2026-12-05');
+        const response = page.waitForResponse(r => r.url().endsWith(base) && r.request().method() === 'POST');
+        await form.getByTestId('modal-primary-action').click();
+        expect((await response).status()).toBeLessThan(400);
+        await expect(form).toHaveCount(0);
+        return page.getByRole('row').filter({ hasText: transactionName });
+    };
+    const row = await create('expense', name);
+    await row.locator('[data-testid^="organization-transaction-edit-"]').click();
+    const edit = page.getByTestId('organization-transaction-form');
+    await edit.locator('#organization-transaction-name').fill(`${name} edited`);
+    await edit.getByTestId('modal-primary-action').click();
+    await expect(edit).toHaveCount(0);
+    const edited = page.getByRole('row').filter({ hasText: `${name} edited` });
+    await edited.locator('[data-testid^="organization-transaction-void-"]').click();
+    await page.getByTestId('confirm-dialog-confirm').click();
+    await expect(edited).toContainText('Đã hủy');
+    const scheduled = await create('upcoming_expense', `${name} scheduled`);
+    await scheduled.locator('[data-testid^="organization-transaction-pay-"]').click();
+    const payment = page.getByTestId('schedule-payment-dialog');
+    await expect(payment.getByTestId('schedule-payment-account')).toBeVisible();
+    await payment.getByTestId('schedule-payment-date').fill('2026-12-06');
+    await payment.getByTestId('modal-primary-action').click();
+    await expect(scheduled.locator('[data-testid^="organization-transaction-pay-"]')).toHaveCount(0);
+    await expect(scheduled).toContainText('2026-12-06');
+});

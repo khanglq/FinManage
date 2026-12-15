@@ -1,0 +1,33 @@
+import { expect, test } from '@playwright/test';
+import { loginAs, setLanguage } from './support.js';
+
+test('Organization account and category screens use the correct scope and language on dev', async ({ page }) => {
+    test.setTimeout(120000);
+    await loginAs(page, 'user@example.test');
+    await setLanguage(page, 'vi');
+    expect((await page.goto('/categories')).status()).toBe(404);
+    expect((await page.goto('/accounts')).status()).toBe(404);
+    const base = '/organizations/default-organization';
+    expect((await page.goto(`${base}/accounts`)).status()).toBe(200);
+    await expect(page.getByTestId('account-add-action')).toBeVisible();
+    const navigation = page.getByRole('complementary', { name: 'Điều hướng chính' }).getByRole('navigation');
+    await expect(navigation.locator(`a[href="${base}/accounts"]`)).toBeVisible();
+    await expect(navigation.locator(`a[href="${base}/categories"]`)).toBeVisible();
+    await page.getByTestId('scope-switcher-trigger').click();
+    await expect(page.getByTestId('scope-switcher-organization-9')).toContainText('Đang hoạt động');
+    await page.getByTestId('scope-switcher-trigger').click();
+    await page.getByRole('link', { name: 'Cash Wallet', exact: true }).click();
+    await expect(page.getByText(/Tiền mặt · VND/)).toBeVisible();
+    await setLanguage(page, 'en');
+    await expect(page.getByText(/Cash · VND/)).toBeVisible();
+    await setLanguage(page, 'vi');
+    expect((await page.goto(`${base}/categories`)).status()).toBe(200);
+    await page.getByTestId('category-add-action').click();
+    await expect(page.getByTestId('category-form-modal').getByText('Tên biểu tượng', { exact: true })).toBeVisible();
+    await page.getByTestId('modal-close').click();
+    await setLanguage(page, 'en');
+    await page.getByTestId('category-add-action').click();
+    await expect(page.getByTestId('category-form-modal').getByText('Icon name', { exact: true })).toBeVisible();
+    await page.getByTestId('modal-close').click();
+    await setLanguage(page, 'vi');
+});

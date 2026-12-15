@@ -1,0 +1,131 @@
+import {
+    ArrowDownToLine,
+    ArrowUpFromLine,
+    BarChart3,
+    CalendarDays,
+    ClipboardList,
+    FolderTree,
+    FolderKanban,
+    Gauge,
+    Goal,
+    HandCoins,
+    ReceiptText,
+    Settings,
+    ShieldCheck,
+    Users,
+    WalletCards,
+} from '@lucide/vue';
+
+export const appNavigation = [
+    {
+        key: 'overview',
+        label: 'Tổng quan',
+        labelKey: 'nav_overview',
+        items: [
+            { key: 'dashboard', label: 'Tài chính cá nhân', labelKey: 'personal_finance', href: '/personal/finance', icon: Gauge, exact: true, activeUrls: ['/dashboard'] },
+        ],
+    },
+    {
+        key: 'transactions',
+        label: 'Giao dịch',
+        labelKey: 'nav_transactions',
+        items: [
+            { key: 'transactions', label: 'Tất cả giao dịch', labelKey: 'transactions_all', href: '/transactions', icon: ReceiptText, exact: true, permission: 'transactions.view' },
+            { key: 'income', label: 'Thu', labelKey: 'income', href: '/income', icon: ArrowDownToLine, exact: true, permission: 'transactions.view' },
+            { key: 'expense', label: 'Chi', labelKey: 'expense', href: '/expense', icon: ArrowUpFromLine, exact: true, permission: 'transactions.view' },
+            { key: 'upcoming-income', label: 'Thu sắp tới', labelKey: 'upcoming_income', href: '/upcoming-income', icon: ArrowDownToLine, exact: true, permission: 'transactions.view' },
+            { key: 'upcoming-expense', label: 'Chi sắp tới', labelKey: 'upcoming_expense', href: '/upcoming-expense', icon: ArrowUpFromLine, exact: true, permission: 'transactions.view' },
+        ],
+    },
+    {
+        key: 'personal',
+        label: 'Tai chinh ca nhan',
+        labelKey: 'personal_finance',
+        items: [
+            { key: 'personal-finance', label: 'Tong quan ca nhan', labelKey: 'personal_finance', href: '/personal/finance', icon: WalletCards, exact: true },
+            { key: 'personal-transactions', label: 'Giao dich ca nhan', labelKey: 'personal_transactions', href: '/personal/finance/transactions', icon: ReceiptText },
+            { key: 'personal-upcoming', labelKey: 'upcoming_transactions', href: '/personal/finance/transactions?type=upcoming_expense', icon: CalendarDays },
+            { key: 'personal-contributions', label: 'Đóng quỹ Team', labelKey: 'personal_team_contributions', href: '/personal/finance/contributions', icon: HandCoins },
+            { key: 'personal-accounts', label: 'Tai khoan ca nhan', labelKey: 'personal_accounts', href: '/personal/finance/accounts', icon: WalletCards },
+            { key: 'personal-categories', label: 'Hang muc ca nhan', labelKey: 'personal_categories', href: '/personal/finance/categories', icon: FolderTree },
+            { key: 'personal-budgets', labelKey: 'personal_budgets', href: '/personal/finance/budgets', icon: ClipboardList },
+            { key: 'personal-goals', labelKey: 'personal_goals', href: '/personal/finance/goals', icon: Goal },
+            { key: 'personal-reports', labelKey: 'personal_reports', href: '/personal/finance/reports', icon: BarChart3 },
+        ],
+    },
+    {
+        key: 'teams',
+        label: 'Doi nhom',
+        labelKey: 'teams',
+        items: [
+            { key: 'teams', label: 'Doi nhom', labelKey: 'teams', href: '/teams', icon: Users, exact: true },
+        ],
+    },
+    {
+        key: 'assets',
+        label: 'Tài sản',
+        labelKey: 'nav_assets',
+        items: [
+            { key: 'accounts', label: 'Tài khoản', labelKey: 'accounts', href: '/accounts', icon: WalletCards, permission: 'accounts.view' },
+        ],
+    },
+    {
+        key: 'projects',
+        label: 'Dự án',
+        labelKey: 'nav_projects',
+        testid: 'project-nav-group',
+        items: [
+            { key: 'projects', label: 'Dự án', labelKey: 'projects', href: '/projects', icon: FolderKanban, exact: true, projectAccess: true },
+            { key: 'project-dashboard', label: 'Tổng quan project', labelKey: 'project_dashboard_menu', projectPath: '', icon: Gauge, exact: true, projectPermission: 'dashboard.view' },
+            { key: 'project-transactions', label: 'Giao dịch project', labelKey: 'project_transactions_menu', projectPath: '/transactions', icon: ReceiptText, projectPermission: 'transactions.view' },
+            { key: 'project-accounts', label: 'Tài khoản project', labelKey: 'project_accounts_menu', projectPath: '/accounts', icon: WalletCards, projectPermission: 'accounts.view' },
+            { key: 'project-budgets', label: 'Ngân sách project', labelKey: 'project_budgets_menu', projectPath: '/budgets', icon: ClipboardList, projectPermission: 'budgets.view' },
+            { key: 'project-goals', label: 'Mục tiêu project', labelKey: 'project_goals_menu', projectPath: '/goals', icon: Goal, projectPermission: 'goals.view' },
+            { key: 'project-categories', label: 'Hạng mục project', labelKey: 'project_categories_menu', projectPath: '/categories', icon: FolderTree, projectPermission: 'categories.view' },
+            { key: 'project-members', label: 'Thành viên project', labelKey: 'project_members_menu', projectPath: '/members', icon: Users, projectPermission: 'projects.members.manage' },
+            { key: 'project-roles', label: 'Vai trò project', labelKey: 'project_roles_menu', projectPath: '/roles', icon: ShieldCheck, projectPermission: 'projects.roles.manage' },
+            { key: 'project-reports', label: 'Báo cáo project', labelKey: 'project_reports_menu', projectPath: '/reports', icon: BarChart3, projectPermission: 'reports.categories.view' },
+        ],
+    },
+    {
+        key: 'catalog',
+        label: 'Danh mục',
+        labelKey: 'nav_catalog',
+        items: [
+            { key: 'categories', label: 'Hạng mục', labelKey: 'categories', href: '/categories', icon: FolderTree, permission: 'categories.view' },
+            { key: 'organization-category-mappings', label: 'Category mapping', labelKey: 'organization_category_mappings', href: '/organizations/default-organization/category-mappings', icon: FolderTree, permissions: ['projects.view', 'categories.update'] },
+        ],
+    },
+    {
+        key: 'planning',
+        label: 'Kế hoạch',
+        labelKey: 'nav_planning',
+        items: [
+            { key: 'budgets', label: 'Ngân sách', labelKey: 'budgets', href: '/budgets', icon: ClipboardList, permission: 'budgets.view' },
+            { key: 'goals', label: 'Mục tiêu', labelKey: 'goals', href: '/goals', icon: Goal, permission: 'goals.view' },
+        ],
+    },
+    {
+        key: 'reports',
+        label: 'Báo cáo',
+        labelKey: 'nav_reports',
+        items: [
+            { key: 'reports', label: 'Tất cả báo cáo', labelKey: 'reports_all', href: '/reports', icon: BarChart3, exact: true, permission: 'reports.view' },
+            { key: 'reports-transactions', label: 'Báo cáo giao dịch', labelKey: 'reports_transactions', href: '/reports/transactions', icon: BarChart3, exact: true, permission: 'reports.transactions.view' },
+            { key: 'reports-monthly', label: 'Báo cáo theo tháng', labelKey: 'reports_monthly', href: '/reports/monthly', icon: BarChart3, exact: true, permission: 'reports.monthly.view' },
+            { key: 'reports-income-expense', label: 'Thu so với chi', labelKey: 'reports_income_expense', href: '/reports/income-vs-expense', icon: BarChart3, exact: true, permission: 'reports.income-vs-expense.view' },
+            { key: 'reports-accounts', label: 'Báo cáo tài khoản', labelKey: 'reports_accounts', href: '/reports/accounts', icon: WalletCards, exact: true, permission: 'reports.accounts.view' },
+            { key: 'organization-rollup-report', label: 'Roll-up report', labelKey: 'organization_rollup_report', href: '/organizations/default-organization/roll-up-report', icon: BarChart3, exact: true, permission: 'reports.rollup.view' },
+        ],
+    },
+    {
+        key: 'admin',
+        label: 'Quản trị',
+        labelKey: 'nav_admin',
+        items: [
+            { key: 'settings', label: 'Cài đặt', labelKey: 'settings', href: '/settings', icon: Settings, exact: true, activeUrls: ['/settings/profile'], permission: 'settings.view' },
+            { key: 'users', label: 'Người dùng', labelKey: 'users', href: '/settings/users', icon: Users, exact: true, permission: 'settings.users.manage' },
+            { key: 'roles', labelKey: 'roles', href: '/settings/roles', icon: ShieldCheck, exact: true, permission: 'settings.roles.manage' },
+        ],
+    },
+];
