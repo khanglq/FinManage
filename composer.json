@@ -4,7 +4,7 @@
     "type": "project",
     "description": "Self-hosted finance management for individuals, teams, projects and organizations.",
     "keywords": ["finance", "laravel", "self-hosted"],
-    "license": "AGPL-3.0-only",
+    "license": "AGPL-3.0",
     "require": {
         "php": "^8.3",
         "inertiajs/inertia-laravel": "^3.1",

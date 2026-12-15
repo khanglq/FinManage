@@ -122,4 +122,4 @@ Dự án hướng tới phát triển cùng cộng đồng. Xem [hướng dẫn 
 
 ## Giấy phép
 
-FinManage được phát hành theo [GNU Affero General Public License v3.0 only (AGPL-3.0-only)](LICENSE). Các thư viện và tài nguyên bên thứ ba có thể có giấy phép riêng.
+FinManage được phát hành theo [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). Các thư viện và tài nguyên bên thứ ba có thể có giấy phép riêng.

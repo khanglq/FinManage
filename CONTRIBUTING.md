@@ -23,4 +23,4 @@ Dùng database riêng cho phát triển và kiểm thử. `phpunit.xml` cấu h�
 
 Không đưa mật khẩu, dữ liệu thật, file `.env`, log hay bản sao database vào issue hoặc pull request. Với lỗ hổng bảo mật, làm theo [SECURITY.md](SECURITY.md) thay vì đăng issue công khai.
 
-Khi đóng góp, bạn đồng ý đóng góp của mình được phân phối theo [AGPL-3.0-only](LICENSE) của dự án và bảo đảm bạn có quyền gửi nội dung đó.
+Khi đóng góp, bạn đồng ý đóng góp của mình được phân phối theo [AGPL-3.0](LICENSE) của dự án và bảo đảm bạn có quyền gửi nội dung đó.
