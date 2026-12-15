@@ -2,7 +2,9 @@
 
 FinManage là ứng dụng web tự triển khai để quản lý tài chính cá nhân và tài chính chung. Một người dùng có thể theo dõi sổ riêng, tham gia quỹ nhóm, làm việc trong các dự án và quản lý tài chính tổ chức ngay trong cùng hệ thống.
 
-Ứng dụng được thiết kế cho cá nhân, hội nhóm, doanh nghiệp nhỏ và startup có nhu cầu ghi nhận thu chi, lập kế hoạch và phối hợp với nhiều thành viên. Bản phát hành đầu đang được chuẩn bị dưới dạng **Alpha** để cộng đồng trải nghiệm và phản hồi.
+Ứng dụng được thiết kế cho cá nhân, hội nhóm, doanh nghiệp nhỏ và startup có nhu cầu ghi nhận thu chi, lập kế hoạch và phối hợp với nhiều thành viên. Bản **Alpha** đầu tiên dành cho cộng đồng trải nghiệm và phản hồi.
+
+Phiên bản: **0.1.0-alpha.1** · Xem [lịch sử thay đổi](CHANGELOG.md).
 
 ## Các vùng làm việc
 
