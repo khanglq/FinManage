@@ -1,0 +1,1 @@
+import{w as n,n as o,k as i}from"./app-Cqd95oLs.js";function h(r,t,s){const u=i();n(()=>u.url,c=>{const e=new URL(c,window.location.origin),a=e.searchParams.get(r);t.includes(a)&&(s(a),e.searchParams.delete(r),o.replace({url:e.pathname+e.search+e.hash,preserveState:!0,preserveScroll:!0}))},{immediate:!0})}export{h as u};

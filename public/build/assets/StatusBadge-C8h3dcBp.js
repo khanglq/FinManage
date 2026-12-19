@@ -1,0 +1,1 @@
+import{f as a,I as s,C as n,o}from"./app-Cqd95oLs.js";const u={__name:"StatusBadge",props:{tone:{type:String,default:"neutral"}},setup(t){return(e,r)=>(o(),a("span",{class:n(["status-badge",`status-${t.tone}`])},[s(e.$slots,"default")],2))}};export{u as _};

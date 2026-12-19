@@ -1,0 +1,1 @@
+import{f as s,I as a,h as r,C as l,o as t}from"./app-Cqd95oLs.js";const n={key:0,class:"filter-actions"},f={__name:"FilterBar",props:{dense:{type:Boolean,default:!1}},setup(o){return(e,c)=>(t(),s("form",{class:l(["filter-bar",{"filter-bar-dense":o.dense}])},[a(e.$slots,"default"),e.$slots.actions?(t(),s("div",n,[a(e.$slots,"actions")])):r("",!0)],2))}};export{f as _};

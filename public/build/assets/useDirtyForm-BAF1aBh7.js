@@ -1,0 +1,1 @@
+import{d as e}from"./AuthenticatedLayout-BaTgBmFg.js";import{H as u}from"./app-Cqd95oLs.js";function f(o,s=()=>!0){let t=null;const r={isDirty:()=>s()&&o.isDirty,focus:()=>{t?.isConnected&&t.focus()}},i=e.register(r);return u(i),n=>{t=n.target,e.activate(r)}}export{f as u};
