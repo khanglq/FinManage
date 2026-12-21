@@ -1,0 +1,13 @@
+{
+  "exclude": [
+    ".local-work/",
+    "public/build/",
+    "public/build-runs/",
+    "public/finmanage-dev*/",
+    "public/echarts*/",
+    "public/ui*/",
+    "public/b12*/",
+    "playwright-report/",
+    "test-results/"
+  ]
+}
