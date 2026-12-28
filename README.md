@@ -2,9 +2,11 @@
 
 FinManage là ứng dụng web tự triển khai để quản lý tài chính cá nhân và tài chính chung. Một người dùng có thể theo dõi sổ riêng, tham gia quỹ nhóm, làm việc trong các dự án và quản lý tài chính tổ chức ngay trong cùng hệ thống.
 
-Ứng dụng được thiết kế cho cá nhân, hội nhóm, doanh nghiệp nhỏ và startup có nhu cầu ghi nhận thu chi, lập kế hoạch và phối hợp với nhiều thành viên. Bản **Alpha** đầu tiên dành cho cộng đồng trải nghiệm và phản hồi.
+Ứng dụng được thiết kế cho cá nhân, hội nhóm, doanh nghiệp nhỏ và startup có nhu cầu ghi nhận thu chi, lập kế hoạch và phối hợp với nhiều thành viên. Bản **Alpha** dành cho cộng đồng trải nghiệm và phản hồi.
 
-Phiên bản: **0.1.0-alpha.1** · Xem [lịch sử thay đổi](CHANGELOG.md).
+Phiên bản: **0.1.4-alpha.1** · Xem [lịch sử thay đổi](CHANGELOG.md).
+
+Hướng dẫn cài mới và nâng cấp database đang sử dụng: [DEPLOY.md](DEPLOY.md). Các file SQL tham khảo: [sql/README.md](sql/README.md).
 
 ## Các vùng làm việc
 
@@ -103,7 +105,13 @@ Chức năng và dữ liệu hiển thị phụ thuộc loại vùng, cấu hìn
 
 Xem [hướng dẫn deploy trên hosting](DEPLOY.md) để cấu hình database, SMTP và Document Root trỏ vào thư mục `public`. Hướng dẫn có hai lựa chọn: khởi tạo dữ liệu hệ thống hoặc dữ liệu demo.
 
-Mã nguồn lấy từ Git cần được build frontend bằng Node.js (`npm install`, `npm run build`). Gói deploy có sẵn `public/build` có thể cài trên hosting không có Node.js.
+Mã nguồn OSS được phát hành kèm frontend trong `public/build`, nên hosting không cần Node.js để chạy giao diện. Người phát triển cần Node.js khi thay đổi và build lại frontend.
+
+## Nâng cấp
+
+Để nâng cấp từ **v0.1.0-alpha.1** lên **v0.1.4-alpha.1** và giữ database đã có dữ liệu, xem [hướng dẫn nâng cấp trong DEPLOY.md](DEPLOY.md).
+
+Nếu cài mới **v0.1.4-alpha.1** trên database trống, làm theo hướng dẫn cài mới trong DEPLOY.md; không cần chạy công cụ nâng cấp hay SQL chuyển đổi.
 
 ## Dữ liệu demo
 

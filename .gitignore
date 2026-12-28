@@ -36,3 +36,4 @@ yarn-error.log
 /public/ui*
 /public/finmanage-dev*
 /public/echarts*
+/sql/backups/
