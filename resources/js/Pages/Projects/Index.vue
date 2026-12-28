@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
+import axios from 'axios';
 import { Link, router, useForm, usePage } from '@inertiajs/vue3';
 import { FolderKanban, Pencil, RotateCcw, Search, Trash2 } from '@lucide/vue';
 import AuthenticatedLayout from '../../Layouts/AuthenticatedLayout.vue';
@@ -13,11 +14,17 @@ import TableToolbar from '../../Components/Ui/TableToolbar.vue';
 import FormField from '../../Components/Form/FormField.vue';
 import FormModalShell from '../../Components/Form/FormModalShell.vue';
 import AppSelect from '../../Components/Form/AppSelect.vue';
+import ScopeCurrencyField from '../../Components/Scope/ScopeCurrencyField.vue';
+import BusinessTimezoneField from '../../Components/Form/BusinessTimezoneField.vue';
+import ScopeCreationReview from '../../Components/Scope/ScopeCreationReview.vue';
+import { resolveCreationChoices } from '../../scopes/scopeCreationReview';
 import { useI18nText } from '../../i18n';
 
 const props = defineProps({
     projects: { type: Array, default: () => [] },
     organizations: { type: Array, default: () => [] },
+    timezone_options: { type: Array, default: () => [] },
+    default_timezone: { type: String, default: '' },
     filters: { type: Object, default: () => ({ search: '', status: 'current' }) },
 });
 const page = usePage();
@@ -25,11 +32,15 @@ const { t } = useI18nText();
 
 const editingId = ref(null);
 const showFormModal = ref(false);
+const reviewing = ref(false);
+const reviewChoices = ref({});
 const pendingConfirmation = ref(null);
 const searchFilter = ref(props.filters.search || '');
 const statusFilter = ref(props.filters.status || 'current');
 const form = useForm({
     organization_id: '',
+    business_timezone: '', currency: '',
+    scope_settings_version: null,
     name: '',
     code: '',
     description: '',
@@ -37,7 +48,51 @@ const form = useForm({
     color: '#2563eb',
     starts_at: '',
     ends_at: '',
+    date_resolutions: {},
+    creation_request_id: '',
 });
+const dateChoices = ref({});
+function resetDateChoice(field) {
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    dateChoices.value = { ...dateChoices.value, [field]: { time: '00:00', candidates: [], message: '', loading: false } };
+}
+function resetAllDateChoices() {
+    form.date_resolutions = {};
+    dateChoices.value = {};
+    for (const field of ['starts_at', 'ends_at']) resetDateChoice(field);
+}
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    const context = `${editingId.value || ''}|${form.organization_id}|${form.business_timezone}|${form.scope_settings_version}`;
+    if (!date || !time) return;
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    state.loading = true; state.message = ''; state.candidates = [];
+    try {
+        const url = editingId.value ? `/projects/${encodeURIComponent(editingId.value)}/project-date-resolution` : '/projects/date-resolution';
+        const params = { date, time, scope_settings_version: form.scope_settings_version };
+        if (!editingId.value) Object.assign(params, { organization_id: form.organization_id, business_timezone: form.business_timezone || null });
+        const { data } = await axios.get(url, { params });
+        if (dateChoices.value[field] !== state || form[field] !== date || state.time !== time.slice(0, 5)
+            || context !== `${editingId.value || ''}|${form.organization_id}|${form.business_timezone}|${form.scope_settings_version}`) return;
+        if (!data.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (data.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!data.candidates.length) state.message = t('scope_date_choice_no_time');
+        else { state.candidates = data.candidates; state.message = t(data.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing'); }
+    } catch (error) {
+        state.message = error.response?.data?.errors?.scope_settings_version?.[0] || error.response?.data?.errors?.time?.[0] || t('scope_date_choice_failed');
+    } finally { state.loading = false; }
+}
+function selectDateChoice(field, offset) {
+    form.date_resolutions = { ...form.date_resolutions, [field]: { time: `${dateChoices.value[field].time}:00`, offset_seconds: Number(offset) } };
+}
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+'; const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 
 const statusLabels = computed(() => ({
     active: t('project_status_active', 'Đang chạy'),
@@ -61,11 +116,26 @@ const listStatusOptions = computed(() => [
 ]);
 const activeCount = computed(() => props.projects.filter((project) => project.status === 'active').length);
 const pausedCount = computed(() => props.projects.filter((project) => project.status === 'paused').length);
+const suggestedTimezone = computed(() => {
+    const organization = props.organizations.find(item => String(item.id) === form.organization_id);
+    return organization ? (organization.business_timezone || '') : props.default_timezone;
+});
+const reviewRows = computed(() => [
+    { label: t('parent_organization'), value: props.organizations.find(item => String(item.id) === form.organization_id)?.name },
+    { label: t('project_name'), value: form.name }, { label: t('project_code'), value: form.code },
+    { label: t('description'), value: form.description }, { label: t('status'), value: statusLabels.value[form.status] },
+    { label: t('color'), value: form.color }, { label: t('starts_at'), value: form.starts_at }, { label: t('ends_at'), value: form.ends_at },
+    { label: t('data_owner'), value: page.props.auth?.user?.name },
+    { label: t('business_timezone'), value: reviewChoices.value.business_timezone },
+    { label: t('scope_currency_label'), value: reviewChoices.value.currency },
+]);
 
 function resetEditor() {
     editingId.value = null;
     form.reset();
+    resetAllDateChoices();
     form.clearErrors();
+    reviewing.value = false;
 }
 
 function openCreate() {
@@ -74,9 +144,11 @@ function openCreate() {
     }
 
     resetEditor();
+    form.creation_request_id = crypto.randomUUID();
     const requested = new URLSearchParams((page.url || '').split('?')[1] || '').get('organization_code');
     const organization = props.organizations.find((item) => item.code?.toLowerCase() === requested?.toLowerCase());
     form.organization_id = organization ? String(organization.id) : '';
+    form.scope_settings_version = organization?.settings_version ?? null;
     showFormModal.value = true;
 }
 
@@ -86,14 +158,20 @@ function closeModal() {
 }
 
 function submit() {
-    const options = { preserveScroll: true, onSuccess: closeModal };
+    if (form.processing) return;
+    const options = { preserveScroll: true, onSuccess: closeModal, onError: () => { reviewing.value = false; } };
 
     if (editingId.value) {
-        form.patch(`/projects/${encodeURIComponent(editingId.value)}`, options);
+        form.transform(data => data).patch(`/projects/${encodeURIComponent(editingId.value)}`, options);
         return;
     }
 
-    form.post('/projects', options);
+    if (!reviewing.value) {
+        reviewChoices.value = resolveCreationChoices(form, suggestedTimezone.value, page.props.scopeCurrencyOptions?.default);
+        reviewing.value = true;
+        return;
+    }
+    form.transform(data => ({ ...data, ...reviewChoices.value })).post('/projects', options);
 }
 
 function edit(project) {
@@ -101,7 +179,9 @@ function edit(project) {
         return;
     }
 
+    resetEditor();
     editingId.value = project.code;
+    form.scope_settings_version = project.settings_version;
     form.name = project.name;
     form.code = project.code || '';
     form.description = project.description || '';
@@ -154,6 +234,13 @@ function openCreateFromQuery(url) {
     }
 }
 
+watch(() => form.organization_id, (id) => {
+    if (! editingId.value) {
+        resetAllDateChoices();
+        form.scope_settings_version = props.organizations.find(item => String(item.id) === id)?.settings_version ?? null;
+    }
+});
+watch(() => form.business_timezone, () => { if (!editingId.value) resetAllDateChoices(); });
 watch(() => page.url, openCreateFromQuery, { immediate: true });
 </script>
 
@@ -257,22 +344,31 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             :show="showFormModal && (editingId ? projects.some(project => project.code === editingId && project.can_update) : organizations.length > 0)"
             :title="editingId ? t('edit_project', 'Sửa project') : t('add_project', 'Thêm project')"
             :guard-form="form" :processing="form.processing"
-            :submit-text="editingId ? t('update', 'Cập nhật') : t('save_project', 'Lưu project')"
+            :submit-text="editingId ? t('update', 'Cập nhật') : t(reviewing ? 'scope_creation_confirm_action' : 'scope_creation_review_action')"
+            :back-text="reviewing && !editingId ? t('scope_creation_back_action') : ''"
             testid="project-form-modal"
             @close="closeModal"
             @submit="submit"
+            @back="reviewing = false"
         >
+            <div v-if="form.errors.creation_request_id" class="alert alert-warning" role="alert">{{ form.errors.creation_request_id }}</div>
+            <ScopeCreationReview v-if="reviewing && !editingId" :rows="reviewRows" />
+            <template v-else>
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <FormField v-if="!editingId" id="project-organization" :label="t('parent_organization', 'Tổ chức quản lý')" :error="form.errors.organization_id" required>
                 <select id="project-organization" v-model="form.organization_id" class="form-select" required>
                     <option value="">{{ t('select_organization', 'Chọn tổ chức') }}</option>
                     <option v-for="organization in organizations" :key="organization.id" :value="String(organization.id)">{{ organization.name }} ({{ organization.code }})</option>
                 </select>
             </FormField>
+            <BusinessTimezoneField v-if="!editingId" id="project-timezone" v-model="form.business_timezone" :options="timezone_options" :suggested="suggestedTimezone" :error="form.errors.business_timezone" :currency-error="form.errors.currency">
+                <ScopeCurrencyField id="project-currency" v-model="form.currency" :error="form.errors.currency" />
+            </BusinessTimezoneField>
             <FormField id="project-name" :label="t('project_name', 'Tên project')" :error="form.errors.name" required>
-                <input id="project-name" v-model="form.name" class="form-control" :placeholder="t('project_name', 'Tên project')">
+                <input id="project-name" v-model="form.name" class="form-control" :placeholder="t('project_name', 'Tên project')" required>
             </FormField>
             <FormField id="project-code" :label="t('project_code', 'Mã project')" :error="form.errors.code" required>
-                <input id="project-code" v-model="form.code" class="form-control text-uppercase" maxlength="64" placeholder="PROJECT-A">
+                <input id="project-code" v-model="form.code" class="form-control text-uppercase" maxlength="64" placeholder="PROJECT-A" required>
             </FormField>
             <FormField id="project-description" :label="t('description', 'Mô tả')" :error="form.errors.description">
                 <textarea id="project-description" v-model="form.description" class="form-control" :placeholder="t('description', 'Mô tả')" rows="3" />
@@ -298,15 +394,19 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             <div class="row g-3">
                 <div class="col-md-6">
                     <FormField id="project-starts-at" :label="t('starts_at', 'Ngày bắt đầu')" :error="form.errors.starts_at">
-                        <input id="project-starts-at" v-model="form.starts_at" class="form-control" type="date">
+                        <input id="project-starts-at" v-model="form.starts_at" class="form-control" type="date" @input="resetDateChoice('starts_at')">
                     </FormField>
                 </div>
                 <div class="col-md-6">
                     <FormField id="project-ends-at" :label="t('ends_at', 'Ngày kết thúc')" :error="form.errors.ends_at">
-                        <input id="project-ends-at" v-model="form.ends_at" class="form-control" type="date">
+                        <input id="project-ends-at" v-model="form.ends_at" class="form-control" type="date" @input="resetDateChoice('ends_at')">
                     </FormField>
                 </div>
             </div>
+            <div v-for="field in ['starts_at', 'ends_at']" :key="field">
+
+            </div>
+            </template>
         </FormModalShell>
 
         <ConfirmDialog

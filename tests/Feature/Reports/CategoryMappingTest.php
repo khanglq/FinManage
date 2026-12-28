@@ -20,6 +20,71 @@ class CategoryMappingTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_mapping_dates_use_organization_explicit_midnight_choice(): void
+    {
+        $fixture = $this->fixture();
+        DB::table('finance_scopes')->where('id', $fixture['organization']->id)->update(['business_timezone' => 'America/Havana']);
+        $service = app(CategoryMappingService::class);
+        $mapping = $service->createMapping($fixture['source'], $fixture['organization'], $fixture['target'], $fixture['actor'],
+            ['effective_from' => '2020-11-01', 'date_resolutions' => ['effective_from' => ['time' => '00:00:00', 'offset_seconds' => -18000]]]);
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'finance_category_mapping', 'entity_id' => $mapping->id,
+            'field_key' => 'effective_from', 'instant_utc' => '2020-11-01 05:00:00.000000', 'origin_offset_seconds' => -18000]);
+        $service->updateMapping($mapping, $fixture['target'], $fixture['actor'],
+            ['effective_from' => '2020-11-01', 'effective_to' => '2020-11-01',
+                'date_resolutions' => ['effective_to' => ['time' => '00:00:00', 'offset_seconds' => -14400]]]);
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'finance_category_mapping', 'entity_id' => $mapping->id,
+            'field_key' => 'effective_to', 'instant_utc' => '2020-11-01 04:00:00.000000', 'origin_offset_seconds' => -14400]);
+    }
+
+    public function test_mapping_effective_dates_reject_an_obsolete_organization_version(): void
+    {
+        $fixture = $this->fixture();
+        $service = app(CategoryMappingService::class);
+        DB::table('finance_scopes')->where('id', $fixture['organization']->id)->update(['settings_version' => 1]);
+        try {
+            $service->createMapping($fixture['source'], $fixture['organization'], $fixture['target'], $fixture['actor'],
+                ['effective_from' => '2026-12-01', 'scope_settings_version' => 0]);
+            $this->fail('Stale mapping dates must not be interpreted in the new timezone.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('scope_settings_version', $error->errors());
+        }
+        $this->assertDatabaseCount('finance_category_mappings', 0);
+        $mapping = $service->createMapping($fixture['source'], $fixture['organization'], $fixture['target'], $fixture['actor'],
+            ['effective_from' => '2026-12-01', 'scope_settings_version' => 1]);
+        try {
+            $service->updateMapping($mapping, $fixture['target'], $fixture['actor'],
+                ['effective_from' => '2026-12-02', 'scope_settings_version' => 0]);
+            $this->fail('A stale update must not overwrite the effective date.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('scope_settings_version', $error->errors());
+        }
+        $this->assertSame('2026-12-01', $mapping->fresh()->effective_from->toDateString());
+    }
+
+    public function test_mapping_mutations_wait_for_the_linked_project_scope(): void
+    {
+        $fixture = $this->fixture();
+        $service = app(CategoryMappingService::class);
+        $scope = $fixture['project']->financeScope;
+        $baseline = (int) $scope->fresh()->data_revision;
+        $mapping = $service->createMapping($fixture['source'], $fixture['organization'], $fixture['target'], $fixture['actor']);
+        $this->assertSame($baseline + 1, (int) $scope->fresh()->data_revision);
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'mapping-project-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scope->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $scope->id)->update(['active_change_id' => $run]);
+        foreach ([fn () => $service->createMapping($fixture['source'], $fixture['organization'], $fixture['target'], $fixture['actor']),
+            fn () => $service->updateMapping($mapping, $fixture['target'], $fixture['actor']),
+            fn () => $service->deleteMapping($mapping, $fixture['actor'])] as $write) {
+            try {
+                $write();
+                $this->fail('Mapping writes must wait while the linked project is being converted.');
+            } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+            $this->assertDatabaseHas('finance_category_mappings', ['id' => $mapping->id]);
+        }
+    }
+
     public function test_category_mapping_schema_supports_direct_effective_dated_mapping(): void
     {
         $this->assertTrue(Schema::hasTable('finance_category_mappings'));

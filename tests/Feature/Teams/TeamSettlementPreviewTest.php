@@ -25,6 +25,36 @@ class TeamSettlementPreviewTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_settlement_http_resolves_midnight_with_management_permission(): void
+    {
+        [$owner, $team] = $this->fixture();
+        $team->update(['business_timezone' => 'America/Havana']);
+        $base = '/teams/'.$team->code.'/settlements';
+        $query = ['date' => '2020-11-01', 'time' => '00:00:00', 'scope_settings_version' => 0];
+        $this->actingAs($owner)->getJson($base.'/date-resolution?'.http_build_query($query))->assertOk()->assertJsonCount(2, 'candidates');
+        $this->getJson($base.'/date-resolution?'.http_build_query([...$query, 'scope_settings_version' => 1]))
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $input = ['period_start' => '2020-11-01', 'period_end' => '2020-11-02', 'scope_settings_version' => 0];
+        $preview = $this->getJson($base.'/preview?'.http_build_query($input))->assertOk()->json();
+        $this->post($base.'/close', ['period_start' => $input['period_start'], 'period_end' => $input['period_end'],
+            'expected_preview' => $preview['token']])->assertRedirect()->assertSessionHasNoErrors();
+        $batch = TeamSettlementBatch::query()->where('finance_scope_id', $team->id)->firstOrFail();
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'team_settlement_batch', 'entity_id' => $batch->id,
+            'field_key' => 'period_start', 'source_kind' => 'auto_local', 'instant_utc' => '2020-11-01 04:00:00.000000', 'origin_offset_seconds' => -14400]);
+        $this->actingAs(User::factory()->create())->getJson($base.'/date-resolution?'.http_build_query($query))->assertNotFound();
+    }
+
+    public function test_stale_settlement_form_cannot_generate_a_fresh_preview(): void
+    {
+        [$owner, $team, $account, $leaf] = $this->fixture();
+        $this->expense($owner, $team, $account, $leaf, 'Expense', '100', '2026-11-05');
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['settings_version' => 1]);
+        $url = "/teams/{$team->code}/settlements/preview?period_start=2026-11-01&period_end=2026-11-30&scope_settings_version=";
+        $this->actingAs($owner)->getJson($url.'0')->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->actingAs($owner)->getJson($url.'1')->assertOk()->assertJsonPath('total', '100.000');
+        $this->assertSame(0, $team->teamSettlementBatches()->count());
+    }
+
     public function test_changed_preview_blocks_close_without_creating_a_batch(): void
     {
         [$owner, $team, $account, $leaf] = $this->fixture();
@@ -244,7 +274,7 @@ class TeamSettlementPreviewTest extends TestCase
     {
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
-        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Preview']);
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Preview', 'currency' => $currency]);
         $account = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'name' => $currency, 'currency' => $currency, 'opening_balance' => '0', 'is_active' => true]);
         $category = Category::create(['finance_scope_id' => $team->id, 'name' => 'Expense', 'type' => 'expense']);

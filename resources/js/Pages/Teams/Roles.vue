@@ -65,6 +65,7 @@ loadRole(firstRole);
                     {{ t('team_roles_read_only', 'Vai trò này hoặc đội nhóm hiện chỉ được xem; bạn không thể sửa quyền tại đây.') }}
                 </div>
                 <fieldset :disabled="form.processing || !selectedRole?.can_edit">
+                    <p class="text-muted small">{{ t('team_report_permissions_help') }}</p>
                     <PermissionMatrix v-model="form.permissions" :groups="permissionGroups" />
                 </fieldset>
                 <button class="btn btn-primary mt-3" type="submit" :disabled="form.processing || !form.isDirty || !selectedRole?.can_edit" data-testid="team-role-save">

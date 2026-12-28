@@ -20,6 +20,8 @@ const props = defineProps({
     can_create: { type: Boolean, default: false },
     can_update: { type: Boolean, default: false },
     can_delete: { type: Boolean, default: false },
+    default_currency: { type: String, default: null },
+    currency_history_error: { type: String, default: null },
 });
 const { t } = useI18nText();
 const editingId = ref(null);
@@ -30,7 +32,7 @@ const form = useForm({
     account_number: '',
     opening_balance: '0.000',
     type: 'cash',
-    currency: 'VND',
+    currency: props.default_currency || '',
     description: '',
     is_active: true,
 });
@@ -45,7 +47,7 @@ function resetForm() {
     form.reset();
     form.opening_balance = '0.000';
     form.type = 'cash';
-    form.currency = 'VND';
+    form.currency = props.default_currency || '';
     form.is_active = true;
     form.clearErrors();
 }
@@ -62,7 +64,7 @@ function edit(account) {
         account_number: account.account_number || '',
         opening_balance: account.opening_balance || '0.000',
         type: account.type || 'cash',
-        currency: account.currency || 'VND',
+        currency: account.currency || '',
         description: account.description || '',
         is_active: account.is_active,
     });
@@ -156,7 +158,7 @@ useQuickCreate('create', ['1'], () => { if (props.can_create) openCreate(); });
             </FormField>
             <div class="row g-3">
                 <div class="col-md-6">
-                    <FormField id="team-opening-balance" :label="t('opening_balance', 'Số dư đầu kỳ')" :error="form.errors.opening_balance" required>
+                    <FormField id="team-opening-balance" :label="`${t('opening_balance', 'Số dư đầu kỳ')} (${form.currency || '—'})`" :error="form.errors.opening_balance" required>
                         <input id="team-opening-balance" v-model="form.opening_balance" class="form-control" type="number" step="0.001">
                     </FormField>
                 </div>
@@ -166,9 +168,8 @@ useQuickCreate('create', ['1'], () => { if (props.can_create) openCreate(); });
                     </FormField>
                 </div>
             </div>
-            <FormField id="team-account-currency" :label="t('currency', 'Tiền tệ')" :error="form.errors.currency">
-                <input id="team-account-currency" v-model="form.currency" class="form-control text-uppercase" maxlength="3" placeholder="VND" data-testid="team-account-currency">
-            </FormField>
+            <p v-if="currency_history_error" class="alert alert-warning" role="alert">{{ currency_history_error }}</p>
+            <p v-if="form.errors.currency" class="text-danger mb-0" role="alert">{{ form.errors.currency }}</p>
             <FormField id="team-account-description" :label="t('description', 'Mô tả')" :error="form.errors.description">
                 <textarea id="team-account-description" v-model="form.description" class="form-control" rows="2" />
             </FormField>

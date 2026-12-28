@@ -18,3 +18,16 @@ export function formatMoneyAmount(amount, decimals = 3) {
     const sign = match[1] === '-' ? '-' : '';
     return `${sign}${whole}${decimal}`;
 }
+
+// Preserve meaningful fractions (including legacy values) rather than rounding them away.
+export function formatCurrencyAmount(amount, currency, language = 'vi') {
+    const locale = language === 'en' ? 'en-US' : 'vi-VN';
+    const minimum = String(currency || '').toUpperCase() === 'USD' ? 2 : 0;
+    const text = String(amount ?? '0').trim();
+    const match = text.match(/^([+-]?)(\d+)(?:\.(\d+))?$/);
+    if (!match) return text;
+    const whole = BigInt(match[2]).toLocaleString(locale);
+    const fraction = (match[3] || '').replace(/0+$/, '').padEnd(minimum, '0');
+    const separator = locale === 'en-US' ? '.' : ',';
+    return `${match[1] === '-' ? '-' : ''}${whole}${fraction ? separator + fraction : ''}`;
+}

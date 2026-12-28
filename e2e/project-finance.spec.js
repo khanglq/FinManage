@@ -85,6 +85,8 @@ test.describe('project finance management', () => {
         await form.locator('#project-starts-at').fill('2026-08-01');
         await form.locator('#project-ends-at').fill('2026-12-31');
 
+        await form.getByTestId('modal-primary-action').click();
+        await expect(form.getByTestId('scope-creation-review')).toBeVisible();
         const response = waitForAction(page, '/projects', 'POST');
         await form.getByTestId('modal-primary-action').click();
         await response;
@@ -202,7 +204,7 @@ test.describe('project finance management', () => {
         const response = waitForAction(page, `/projects/${fixture.projects.factoryA.code}/transactions`, 'POST');
         await form.getByTestId('modal-primary-action').click();
         await response;
-        await expect(form.getByText('Vui lòng chọn hạng mục dự án.', { exact: true })).toBeVisible();
+        await expect(form.getByText(/Vui lòng chọn hạng mục dự án\.|Please choose a project category\./i)).toBeVisible();
         await expect(transactionRow(page, name)).toHaveCount(0);
     });
 
@@ -262,13 +264,14 @@ test.describe('project finance management', () => {
 
     test('E2E-PROJ-014 - Project Dashboard Shows Local Category Breakdown', async ({ page }) => {
         await loginAs(page, 'project.manager@example.test');
+        await setLanguage(page, 'vi');
         await page.goto(projectPath('factoryA'));
 
         await expect(page.getByTestId('project-dashboard-project-category-breakdown')).toContainText('Labor');
         const dashboard = JSON.parse(await page.locator('script[data-page="app"]').textContent()).props;
         const labor = dashboard.project_category_breakdown.find((row) => row.label.includes('Labor') && row.currency === 'VND');
         expect(Number(labor?.amount)).toBeGreaterThan(0);
-        const displayedAmount = Number(labor.amount).toLocaleString('vi-VN', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+        const displayedAmount = Number(labor.amount).toLocaleString('vi-VN', { minimumFractionDigits: 0, maximumFractionDigits: 3 });
         await expect(page.getByTestId('project-dashboard-project-category-breakdown')).toContainText(displayedAmount);
         await expect(page.getByTestId('project-dashboard-common-category-breakdown')).toHaveCount(0);
         await page.goto(`${projectPath('factoryA')}/reports`);
@@ -282,7 +285,9 @@ test.describe('project finance management', () => {
 
         await expect(page.getByTestId('common-category-report-scope-select')).toBeVisible();
         await expect(page.getByText('FACTORY-A').first()).toBeVisible();
-        await expect(page.getByText('Labor').first()).toBeVisible();
+        // The fixture has no Project → Organization category mapping: its facts
+        // must remain in the total under the explicit unmapped bucket.
+        await expect(page.getByRole('row').filter({ hasText: 'FACTORY-A' })).toContainText(/chưa ánh xạ|unmapped/i);
         await expect(page.getByText('FACTORY-B')).toHaveCount(0);
     });
 
@@ -543,7 +548,7 @@ test.describe('project finance management', () => {
         await loginAs(page, 'project.manager@example.test');
         await page.goto(`${projectPath('factoryA')}/accounts`);
         accountRow = page.locator('[data-testid^="project-account-row-"]').filter({ hasText: renamed }).first();
-        await expect(accountRow).toContainText('750,000');
+        await expect(accountRow.locator('td').nth(5)).toHaveText(/\s*750\s*VND\s*/);
         const crossProject = await csrfRequest(page, 'PUT', `${projectPath('factoryA')}/accounts/${fixture.accounts.factoryBCash.id}`, {
             form: {
                 name: 'Invalid cross project account update',
@@ -588,7 +593,7 @@ test.describe('project finance management', () => {
         const budgetRow = page.locator('[data-testid^="project-budget-row-"]')
             .filter({ hasText: 'Construction / Labor' }).filter({ hasText: period })
             .first();
-        await expect(budgetRow).toContainText('321,000');
+        await expect(budgetRow).toContainText(/321\s*VND/);
 
         const duplicate = await csrfRequest(page, 'POST', `${projectPath('factoryA')}/budgets`, {
             form: {
@@ -600,7 +605,10 @@ test.describe('project finance management', () => {
         });
         expect(duplicate.status()).toBe(302);
         await page.goto(`${projectPath('factoryA')}/budgets`);
-        await expect(page.getByText('6.000,000')).toHaveCount(0);
+        const samePeriod = page.locator('[data-testid^="project-budget-row-"]')
+            .filter({ hasText: 'Construction / Labor' }).filter({ hasText: period });
+        await expect(samePeriod).toHaveCount(1);
+        await expect(samePeriod).toContainText(/5[.,]000\s*VND/);
     });
 
     test('E2E-PROJ-031 - Project Goal Account Ownership', async ({ page }) => {

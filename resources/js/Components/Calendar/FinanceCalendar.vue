@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import FullCalendar from '@fullcalendar/vue3';
 import dayGridPlugin from '@fullcalendar/daygrid';
 import viLocale from '@fullcalendar/core/locales/vi';
+import { formatCurrencyAmount } from '../moneyDisplay';
 import { useI18nText } from '../../i18n';
 
 const props = defineProps({
@@ -39,10 +40,14 @@ function eventContent(info) {
     title.textContent = info.event.title;
     wrapper.appendChild(title);
 
-    if (! props.compact && info.event.extendedProps.amount) {
+    if (! props.compact && info.event.extendedProps.amount != null) {
         const amount = document.createElement('span');
         amount.className = 'finance-calendar-event-amount';
-        amount.textContent = Number(info.event.extendedProps.amount).toLocaleString();
+        const currency = info.event.extendedProps.currency || 'UNKNOWN';
+        const language = t('calendar_locale', 'vi');
+        const label = currency === 'UNKNOWN' ? t('currency_unknown') : currency;
+        amount.textContent = `${formatCurrencyAmount(info.event.extendedProps.amount, currency, language)} ${label}`;
+        amount.title = t('money_format_explanation');
         wrapper.appendChild(amount);
     }
 

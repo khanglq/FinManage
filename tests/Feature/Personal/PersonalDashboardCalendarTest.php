@@ -20,6 +20,7 @@ class PersonalDashboardCalendarTest extends TestCase
     {
         $owner = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($owner);
+        $scope->update(['currency_code' => 'USD']);
         $account = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $scope->id,
             'name' => 'Personal USD', 'opening_balance' => '0', 'currency' => 'USD', 'is_active' => true]);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Living', 'type' => 'expense']);

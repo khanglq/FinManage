@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../composables/scopeDate.js';
 import AppFileInput from "../../Components/Form/AppFileInput.vue";
 import { useQuickCreate } from '../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
@@ -11,6 +13,7 @@ import Pagination from '../../Components/Pagination.vue';
 import AppSelect from '../../Components/Form/AppSelect.vue';
 import FormField from '../../Components/Form/FormField.vue';
 import FormModalShell from '../../Components/Form/FormModalShell.vue';
+import ScheduledPaymentDialog from '../../Components/Form/ScheduledPaymentDialog.vue';
 import ConfirmDialog from '../../Components/Ui/ConfirmDialog.vue';
 import ContentCard from '../../Components/Ui/ContentCard.vue';
 import EmptyState from '../../Components/Ui/EmptyState.vue';
@@ -18,6 +21,7 @@ import MetricCard from '../../Components/Ui/MetricCard.vue';
 import StatusBadge from '../../Components/Ui/StatusBadge.vue';
 import { useI18nText } from '../../i18n';
 
+const scopePage = useScopePage();
 const props = defineProps({
     team: { type: Object, required: true },
     items: { type: Object, required: true },
@@ -39,16 +43,19 @@ const editingId = ref(null);
 const editingCreatorId = ref(null);
 const showFormModal = ref(false);
 const pendingConfirmation = ref(null);
+const payment = ref(null);
 const archivedAccount = ref(null);
 const archivedSubCategory = ref(null);
 const form = useForm({
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion ?? 0,
     type: 'expense',
     account_id: '',
     sub_category_id: '',
     name: '',
     amount: '',
-    transaction_date: new Date().toISOString().slice(0, 10),
+    transaction_date: scopeBusinessToday(scopePage.props.activeScope),
     due_date: '',
+    date_resolutions: {},
     reference: '',
     description: '',
     receipt: null,
@@ -59,11 +66,58 @@ const form = useForm({
     participant_ids: [],
     split_amounts: {},
 });
+const dateChoice = ref({ time: '00:00', candidates: [], message: '', loading: false });
+const dateField = computed(() => form.type.startsWith('upcoming_') ? 'due_date' : 'transaction_date');
+
+function resetDateChoice() {
+    form.date_resolutions = {};
+    dateChoice.value = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices() {
+    const state = dateChoice.value;
+    const field = dateField.value;
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    form.date_resolutions = {};
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(form.scope_settings_version) });
+        const response = await fetch(`/teams/${encodeURIComponent(props.team.code)}/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (dateChoice.value !== state || dateField.value !== field || form[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        else if (!result.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (result.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!result.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch {
+        state.message = t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(offset) {
+    form.date_resolutions = { [dateField.value]: { time: `${dateChoice.value.time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const typeOptions = computed(() => [
     { value: 'income', label: t('income', 'Thu') },
     { value: 'expense', label: t('expense', 'Chi') },
-    { value: 'upcoming_income', label: t('upcoming_income', 'Thu sắp tới') },
-    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi sắp tới') },
+    { value: 'upcoming_income', label: t('upcoming_income', 'Thu dự kiến') },
+    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi dự kiến') },
 ]);
 const accountOptions = computed(() => {
     const options = props.accounts.map((item) => ({ value: String(item.id), label: item.name }));
@@ -94,9 +148,11 @@ function resetForm() {
     archivedAccount.value = null;
     archivedSubCategory.value = null;
     form.reset();
+    resetDateChoice();
     Object.assign(form, {
         type: 'expense',
-        transaction_date: new Date().toISOString().slice(0, 10),
+        scope_settings_version: scopePage.props.activeScope?.settingsVersion ?? 0,
+        transaction_date: scopeBusinessToday(scopePage.props.activeScope),
         splits_enabled: false,
         split_version: null,
         split_mode: 'equal',
@@ -113,6 +169,9 @@ function openCreate() {
 }
 
 function edit(item) {
+    resetDateChoice();
+    form.clearErrors();
+    form.scope_settings_version = scopePage.props.activeScope?.settingsVersion ?? 0;
     editingId.value = item.id;
     form.receipt = null;
     editingCreatorId.value = item.created_by_user_id;
@@ -141,7 +200,12 @@ function edit(item) {
 function submit() {
     const base = `/teams/${encodeURIComponent(props.team.code)}/transactions`;
     const options = { preserveScroll: true, onSuccess: () => { showFormModal.value = false; resetForm(); } };
-    form.transform(data => editingId.value ? { ...data, _method: 'put' } : data)
+    form.transform(data => {
+        const planned = data.type.startsWith('upcoming_');
+        const normalized = { ...data, transaction_date: planned ? null : data.transaction_date,
+            date_resolutions: Object.fromEntries(Object.entries(data.date_resolutions).filter(([key]) => key === (planned ? 'due_date' : 'transaction_date'))) };
+        return editingId.value ? { ...normalized, _method: 'put' } : normalized;
+    })
         .post(editingId.value ? `${base}/${editingId.value}` : base, options);
 }
 
@@ -182,7 +246,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (props.can_create
                     <thead><tr><th>{{ t('date', 'Ngày') }}</th><th>{{ t('name', 'Tên') }}</th><th>{{ t('category', 'Hạng mục') }}</th><th>{{ t('member_split', 'Phân bổ thành viên') }}</th><th class="text-end">{{ t('amount', 'Số tiền') }}</th><th v-if="can_update || can_delete" class="text-end">{{ t('actions', 'Thao tác') }}</th></tr></thead>
                     <tbody>
                         <tr v-for="item in items.data" :key="item.id">
-                            <td>{{ String(item.transaction_date).slice(0, 10) }}</td>
+                            <td>{{ String((item.type?.startsWith('upcoming_') ? item.due_date : item.transaction_date) || '').slice(0, 10) || '—' }}</td>
                             <td><div class="fw-semibold">{{ item.name }}</div>
                                 <a v-if="item.receipt_path" :href="`/teams/${encodeURIComponent(team.code)}/transactions/${item.id}/receipt`" target="_blank" rel="noopener noreferrer">{{ t('receipt', 'Chứng từ') }}</a>
                                 <StatusBadge :tone="item.type.includes('income') ? 'success' : 'danger'">{{ typeOptions.find(option => option.value === item.type)?.label || item.type }}</StatusBadge> <StatusBadge v-if="item.is_voided" tone="neutral">{{ t('status_voided', 'Đã hủy') }}</StatusBadge></td>
@@ -207,6 +271,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (props.can_create
                             <td class="text-end"><MoneyText :amount="item.amount" :currency="item.resolved_currency" /></td>
                             <td v-if="can_update || can_delete" class="text-end">
                                 <template v-if="!item.is_voided">
+                                <button v-if="can_update && item.status === 'upcoming'" class="btn btn-sm btn-outline-success me-1" type="button" @click="payment = item">{{ t('mark_paid', 'Đánh dấu đã thanh toán') }}</button>
                                 <button v-if="can_update" class="btn btn-sm btn-outline-primary me-1" type="button" :title="t('edit', 'Sửa')" @click="edit(item)"><Pencil :size="15" /></button>
                                 <button v-if="can_delete" class="btn btn-sm btn-outline-danger" type="button" :title="t('void_transaction', 'Hủy giao dịch')" @click="destroyTransaction(item)"><Trash2 :size="15" /></button>
                                 </template>
@@ -220,6 +285,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (props.can_create
         </ContentCard>
 
         <FormModalShell :show="showFormModal" :title="editingId ? t('edit_transaction', 'Sửa giao dịch') : t('add_transaction', 'Thêm giao dịch')" :guard-form="form" :processing="form.processing" :submit-text="t('save', 'Lưu')" testid="team-transaction-form-modal" @close="showFormModal = false" @submit="submit">
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <div class="row g-3">
                 <div class="col-md-6"><FormField id="team-transaction-type" :label="t('transaction_type', 'Loại giao dịch')" :error="form.errors.type" required><AppSelect id="team-transaction-type" v-model="form.type" :options="typeOptions" testid="team-transaction-type-select" /></FormField></div>
                 <div class="col-md-6"><FormField id="team-transaction-account" :label="t('account', 'Tài khoản')" :error="form.errors.account_id" required><AppSelect id="team-transaction-account" v-model="form.account_id" :options="accountOptions" searchable testid="team-transaction-account-select" /></FormField></div>
@@ -227,8 +293,9 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (props.can_create
             <FormField id="team-transaction-category" :label="t('sub_category', 'Phân loại')" :error="form.errors.sub_category_id" required><AppSelect id="team-transaction-category" v-model="form.sub_category_id" :options="subCategoryOptions" searchable testid="team-transaction-sub-category-select" /></FormField>
             <FormField id="team-transaction-name" :label="t('transaction_name', 'Tên giao dịch')" :error="form.errors.name" required><input id="team-transaction-name" v-model="form.name" class="form-control" data-testid="team-transaction-name"></FormField>
             <div class="row g-3">
-                <div class="col-md-6"><FormField id="team-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required><input id="team-transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001" data-testid="team-transaction-amount"></FormField></div>
-                <div class="col-md-6"><FormField id="team-transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required><input id="team-transaction-date" v-model="form.transaction_date" class="form-control" type="date"></FormField></div>
+                <div class="col-md-6"><FormField id="team-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" :help="t('money_input_explanation')" required><input id="team-transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001" data-testid="team-transaction-amount"></FormField></div>
+                <div v-if="dateField === 'transaction_date'" class="col-md-6"><FormField id="team-transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required><input id="team-transaction-date" v-model="form.transaction_date" class="form-control" type="date" @input="resetDateChoice"></FormField></div>
+                <div v-else class="col-md-6"><FormField id="team-transaction-due" :label="t('planned_transaction_date')" :error="form.errors.due_date" required><input id="team-transaction-due" v-model="form.due_date" class="form-control" type="date" @input="resetDateChoice"></FormField></div>
             </div>
             <FormField id="team-transaction-receipt" :label="t('receipt', 'Chứng từ')" :error="form.errors.receipt">
                 <AppFileInput id="team-transaction-receipt" type="file" class="form-control" accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" @change="form.receipt = $event.target.files[0] ?? null" />
@@ -237,6 +304,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (props.can_create
             <TransactionSplitEditor :form="form" :members="active_members" :amount="form.amount" :currency="selectedCurrency" :creator-id="splitCreatorId" />
         </FormModalShell>
 
+        <ScheduledPaymentDialog v-if="payment" :transaction="payment" :accounts="accounts" :url="`/teams/${encodeURIComponent(team.code)}/transactions/${payment.id}/pay`" @close="payment = null" />
         <ConfirmDialog :show="Boolean(pendingConfirmation)" :message="pendingConfirmation?.message" :confirm-text="pendingConfirmation?.confirmText" @cancel="pendingConfirmation = null" @confirm="confirmPendingAction" />
     </AuthenticatedLayout>
 </template>

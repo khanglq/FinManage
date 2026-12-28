@@ -57,6 +57,7 @@ function resolveItem(item) {
         return {
             ...item,
             href: `/projects/${encodeURIComponent(props.activeProject.code)}${item.projectPath}`,
+            activePrefix: item.projectActivePath ? `/projects/${encodeURIComponent(props.activeProject.code)}${item.projectActivePath}` : item.activePrefix,
         };
     }
 
@@ -92,6 +93,10 @@ function isActive(item) {
     const currentPath = props.currentUrl.split('?')[0];
 
     if (item.activeUrls?.includes(currentPath)) {
+        return true;
+    }
+
+    if (item.activePrefix && (currentPath === item.activePrefix || currentPath.startsWith(`${item.activePrefix}/`))) {
         return true;
     }
 

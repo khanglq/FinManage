@@ -20,6 +20,30 @@ class CategoryMappingController extends Controller
         private readonly CategoryMappingService $categoryMappingService,
     ) {}
 
+    public function dateResolution(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $organization = $this->resolveOrganization($request);
+        $data = $request->validate(['scope_settings_version' => ['required', 'integer', 'min:0'],
+            'date' => ['required', 'date_format:Y-m-d'], 'time' => ['required', 'date_format:H:i:s']]);
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $organization->id], function () use ($request, $organization, $data) {
+            $scope = app(\App\Services\Organizations\OrganizationMemberAccessGuard::class)->lock($request->user(), $organization, 'categories.update');
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $data['scope_settings_version']);
+            try {
+                $zone = (string) $scope->business_timezone;
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, didWrite: static fn (): bool => false);
+    }
+
     public function index(Request $request): Response
     {
         $organization = $this->resolveOrganization($request);
@@ -34,6 +58,7 @@ class CategoryMappingController extends Controller
                 'id' => $organization->id,
                 'name' => $organization->name,
                 'code' => $organization->code,
+                'settings_version' => (int) $organization->settings_version,
                 'routes' => $this->organizationRoutes($organization),
             ],
             'projects' => $projects->map(fn (Project $project): array => [
@@ -57,8 +82,14 @@ class CategoryMappingController extends Controller
             'target_sub_category_id' => ['required', 'integer', 'exists:sub_categories,id'],
             'effective_from' => ['nullable', 'date'],
             'effective_to' => ['nullable', 'date', 'after_or_equal:effective_from'],
+            'date_resolutions' => ['sometimes', 'array:effective_from,effective_to'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
+            'scope_settings_version' => ['nullable', 'integer', 'min:0'],
             'reason' => ['nullable', 'string', 'max:1000'],
         ]);
+        $data['scope_settings_version'] = $data['scope_settings_version'] ?? null;
 
         $this->categoryMappingService->createMapping(
             SubCategory::query()->findOrFail($data['source_sub_category_id']),
@@ -81,8 +112,14 @@ class CategoryMappingController extends Controller
             'target_sub_category_id' => ['required', 'integer', 'exists:sub_categories,id'],
             'effective_from' => ['nullable', 'date'],
             'effective_to' => ['nullable', 'date', 'after_or_equal:effective_from'],
+            'date_resolutions' => ['sometimes', 'array:effective_from,effective_to'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
+            'scope_settings_version' => ['nullable', 'integer', 'min:0'],
             'reason' => ['nullable', 'string', 'max:1000'],
         ]);
+        $data['scope_settings_version'] = $data['scope_settings_version'] ?? null;
 
         $this->categoryMappingService->updateMapping(
             $mapping,

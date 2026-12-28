@@ -15,8 +15,8 @@ const selectedEvent = ref(null);
 const typeMeta = computed(() => ({
     income: { label: t('income', 'Thu'), color: '#0ab39c', tone: 'success' },
     expense: { label: t('expense', 'Chi'), color: '#f06548', tone: 'danger' },
-    upcoming_income: { label: t('upcoming_income', 'Thu sắp tới'), color: '#299cdb', tone: 'info' },
-    upcoming_expense: { label: t('upcoming_expense', 'Chi sắp tới'), color: '#f7b84b', tone: 'warning' },
+    upcoming_income: { label: t('upcoming_income', 'Thu dự kiến'), color: '#299cdb', tone: 'info' },
+    upcoming_expense: { label: t('upcoming_expense', 'Chi dự kiến'), color: '#f7b84b', tone: 'warning' },
 }));
 
 function selectEvent(event) {
@@ -25,7 +25,7 @@ function selectEvent(event) {
 </script>
 
 <template>
-    <AuthenticatedLayout :title="t('calendar', 'Lịch giao dịch')" :subtitle="t('calendar_subtitle', 'Theo dõi ngày ghi nhận và các khoản sắp tới')">
+    <AuthenticatedLayout :title="t('calendar', 'Lịch giao dịch')" :subtitle="t('calendar_subtitle', 'Theo dõi ngày ghi nhận và các khoản dự kiến')">
         <div class="row g-3">
             <div class="col-xl-9">
                 <ContentCard :title="t('month_calendar', 'Lịch tháng')" :subtitle="t('calendar_card_subtitle', 'Click vào sự kiện để xem chi tiết')">

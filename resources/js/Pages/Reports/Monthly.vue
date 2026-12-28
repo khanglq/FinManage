@@ -40,7 +40,7 @@ function filter() {
 }
 
 function resetFilters() {
-    filters.year = new Date().getFullYear();
+    filters.year = props.year;
     filters.type = '';
 
     router.get(`${props.reportBasePath}/monthly`, {}, { preserveState: true, replace: true });

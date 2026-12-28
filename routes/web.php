@@ -85,6 +85,20 @@ Route::get('/organization-invitations/{token}', [OrganizationInvitationControlle
     ->middleware('throttle:invitation-view')->name('organization-invitations.show');
 
 Route::middleware('auth')->group(function (): void {
+    Route::patch('/scope-settings/{scopeId}/currency', [\App\Http\Controllers\ScopeCurrencyController::class, 'update'])
+        ->whereNumber('scopeId')->name('scope-currency.update');
+    Route::get('/scope-settings/{scopeId}/currency', [\App\Http\Controllers\ScopeCurrencyChangeController::class, 'show'])
+        ->whereNumber('scopeId')->name('scope-currency.show');
+    Route::post('/scope-settings/{scopeId}/currency/preview', [\App\Http\Controllers\ScopeCurrencyChangeController::class, 'preview'])
+        ->whereNumber('scopeId')->name('scope-currency.preview');
+    Route::post('/scope-settings/{scopeId}/currency/confirm', [\App\Http\Controllers\ScopeCurrencyChangeController::class, 'confirm'])
+        ->whereNumber('scopeId')->name('scope-currency.confirm');
+    Route::get('/scope-settings/{scopeId}/timezone', [\App\Http\Controllers\ScopeTimezoneChangeController::class, 'show'])
+        ->whereNumber('scopeId')->name('scope-timezone.show');
+    Route::post('/scope-settings/{scopeId}/timezone/preview', [\App\Http\Controllers\ScopeTimezoneChangeController::class, 'preview'])
+        ->whereNumber('scopeId')->name('scope-timezone.preview');
+    Route::post('/scope-settings/{scopeId}/timezone/confirm', [\App\Http\Controllers\ScopeTimezoneChangeController::class, 'confirm'])
+        ->whereNumber('scopeId')->name('scope-timezone.confirm');
     Route::get('/email/verify', [EmailVerificationController::class, 'notice'])->name('verification.notice');
     Route::post('/email/verification-notification', [EmailVerificationController::class, 'send'])->middleware('throttle:'.config('finmanage.identity.verification_send_rate_per_minute').',1')->name('verification.send');
     Route::get('/email/verify/{token}', [EmailVerificationController::class, 'show'])->middleware('throttle:'.config('finmanage.identity.verification_view_rate_per_minute').',1')->name('verification.show');
@@ -95,6 +109,7 @@ Route::middleware('auth')->group(function (): void {
 
     Route::middleware('personal-finance.context')->prefix('/personal/finance')->name('personal.finance.')->group(function (): void {
         Route::get('/', PersonalDashboardController::class)->name('dashboard');
+        Route::get('/settings', fn () => \Inertia\Inertia::render('Personal/Settings'))->name('settings');
         Route::get('/accounts', [PersonalAccountController::class, 'index'])->name('accounts.index');
         Route::post('/accounts', [PersonalAccountController::class, 'store'])->name('accounts.store');
         Route::put('/accounts/{account}', [PersonalAccountController::class, 'update'])->name('accounts.update');
@@ -106,6 +121,7 @@ Route::middleware('auth')->group(function (): void {
         Route::post('/sub-categories', [PersonalCategoryController::class, 'storeSubCategory'])->name('sub-categories.store');
         Route::put('/sub-categories/{subCategory}', [PersonalCategoryController::class, 'updateSubCategory'])->name('sub-categories.update');
         Route::delete('/sub-categories/{subCategory}', [PersonalCategoryController::class, 'destroySubCategory'])->name('sub-categories.destroy');
+        Route::get('/date-resolution', [PersonalTransactionController::class, 'dateResolution'])->name('date-resolution');
         Route::get('/transactions', [PersonalTransactionController::class, 'index'])->name('transactions.index');
         Route::post('/transactions', [PersonalTransactionController::class, 'store'])->name('transactions.store');
         Route::put('/transactions/{transaction}', [PersonalTransactionController::class, 'update'])->name('transactions.update');
@@ -128,6 +144,15 @@ Route::middleware('auth')->group(function (): void {
         Route::get('/team-payments', [PersonalTeamPaymentController::class, 'index'])->name('team-payments.index');
         Route::post('/team-payments/{settlement}/payments', [PersonalTeamPaymentController::class, 'store'])->name('team-payments.store');
         Route::get('/reports', [PersonalReportController::class, 'index'])->name('reports.index');
+        Route::get('/reports/export', [PersonalReportController::class, 'export'])->name('reports.export');
+        Route::get('/reports/hub', [PersonalReportController::class, 'hub'])->name('reports.hub');
+        Route::get('/reports/accounts/export', [PersonalReportController::class, 'accountExport'])->name('reports.accounts.export');
+        Route::get('/reports/accounts', [PersonalReportController::class, 'accounts'])->name('reports.accounts');
+        Route::get('/reports/budgets/export', [PersonalBudgetController::class, 'reportExport'])->name('reports.budgets.export');
+        Route::get('/reports/budgets', [PersonalBudgetController::class, 'report'])->name('reports.budgets');
+        Route::get('/reports/analysis/{view}', [PersonalReportController::class, 'analysis'])->name('reports.analysis');
+        Route::get('/reports/transactions/{kind}/export', [PersonalReportController::class, 'transactionExport'])->name('reports.transactions.export');
+        Route::get('/reports/transactions/{kind}', [PersonalReportController::class, 'transactionReport'])->name('reports.transactions');
     });
 
     Route::get('/teams', [TeamController::class, 'index'])->name('teams.index');
@@ -163,12 +188,27 @@ Route::middleware('auth')->group(function (): void {
         Route::post('/sub-categories', [TeamCategoryController::class, 'storeSubCategory'])->middleware('permission:categories.create')->name('sub-categories.store');
         Route::put('/sub-categories/{subCategory}', [TeamCategoryController::class, 'updateSubCategory'])->middleware('permission:categories.update')->name('sub-categories.update');
         Route::delete('/sub-categories/{subCategory}', [TeamCategoryController::class, 'destroySubCategory'])->middleware('permission:categories.delete')->name('sub-categories.destroy');
+        Route::get('/date-resolution', [TeamTransactionController::class, 'dateResolution'])->middleware('permission:transactions.view')->name('date-resolution');
         Route::get('/transactions', [TeamTransactionController::class, 'index'])->middleware('permission:transactions.view')->name('transactions.index');
         Route::get('/transactions/{transaction}/receipt', [TeamTransactionController::class, 'receipt'])->withTrashed()->middleware('permission:transactions.view')->name('transactions.receipt');
         Route::post('/transactions', [TeamTransactionController::class, 'store'])->middleware('permission:transactions.create')->name('transactions.store');
+        Route::post('/transactions/{transaction}/pay', [TeamTransactionController::class, 'pay'])->middleware('permission:transactions.update')->name('transactions.pay');
         Route::put('/transactions/{transaction}', [TeamTransactionController::class, 'update'])->middleware('permission:transactions.update')->name('transactions.update');
         Route::delete('/transactions/{transaction}', [TeamTransactionController::class, 'destroy'])->middleware('permission:transactions.delete')->name('transactions.destroy');
         Route::get('/reports', [TeamReportController::class, 'index'])->middleware('permission:reports.view')->name('reports.index');
+        Route::get('/reports/hub', [TeamReportController::class, 'hub'])->middleware('permission:reports.view')->name('reports.hub');
+        Route::get('/reports/accounts/export', [TeamReportController::class, 'accountExport'])->middleware(['permission:reports.view', 'permission:accounts.view', 'permission:reports.export'])->name('reports.accounts.export');
+        Route::get('/reports/accounts', [TeamReportController::class, 'accounts'])->middleware(['permission:reports.view', 'permission:accounts.view'])->name('reports.accounts');
+        Route::get('/reports/analysis/{view}', [TeamReportController::class, 'analysis'])->middleware('permission:reports.view')->name('reports.analysis');
+        Route::get('/reports/transactions/{kind}/export', [TeamReportController::class, 'transactionExport'])->middleware(['permission:reports.view', 'permission:transactions.view', 'permission:reports.export'])->name('reports.transactions.export');
+        Route::get('/reports/transactions/{kind}', [TeamReportController::class, 'transactionReport'])->middleware(['permission:reports.view', 'permission:transactions.view'])->name('reports.transactions');
+        Route::get('/reports/cashflow/export', [TeamReportController::class, 'exportCashflow'])->middleware(['permission:reports.view', 'permission:reports.export'])->name('reports.cashflow.export');
+        Route::get('/reports/contributions/export', [TeamReportController::class, 'exportContributions'])->middleware(['permission:reports.view', 'permission:reports.export', 'permission:teams.contributions.view'])->name('reports.contributions.export');
+        Route::get('/reports/contributions/detail/export', [TeamReportController::class, 'contributionReportExport'])->middleware(['permission:reports.view', 'permission:reports.export', 'permission:teams.contributions.view'])->name('reports.contributions.detail.export');
+        Route::get('/reports/contributions', [TeamReportController::class, 'contributionReport'])->middleware(['permission:reports.view', 'permission:teams.contributions.view'])->name('reports.contributions');
+        Route::get('/reports/debt/export', [TeamReportController::class, 'exportDebt'])->middleware(['permission:reports.view', 'permission:reports.export', 'permission:teams.settlements.view'])->name('reports.debt.export');
+        Route::get('/reports/settlements/export', [TeamReportController::class, 'settlementReportExport'])->middleware(['permission:reports.view', 'permission:reports.export', 'permission:teams.settlements.view'])->name('reports.settlements.export');
+        Route::get('/reports/settlements', [TeamReportController::class, 'settlementReport'])->middleware(['permission:reports.view', 'permission:teams.settlements.view'])->name('reports.settlements');
         Route::get('/contributions', [TeamContributionController::class, 'index'])
             ->middleware('permission:teams.contributions.view')
             ->name('contributions.index');
@@ -184,7 +224,10 @@ Route::middleware('auth')->group(function (): void {
         Route::put('/contribution-settings', [TeamContributionSettingController::class, 'update'])
             ->middleware('permission:teams.contributions.settings.manage')
             ->name('contribution-settings.update');
+        Route::get('/contributions/date-resolution', [TeamContributionController::class, 'dateResolution'])->middleware('permission:teams.contributions.record')->name('contributions.date-resolution');
         Route::get('/settlements', [TeamSettlementController::class, 'index'])->middleware('permission:teams.settlements.view')->name('settlements.index');
+        Route::get('/settlements/date-resolution', [TeamSettlementController::class, 'dateResolution'])->middleware('permission:teams.settlements.manage')->name('settlements.date-resolution');
+        Route::get('/settlements/{settlement}/payments/date-resolution', [TeamSettlementController::class, 'paymentDateResolution'])->middleware('permission:teams.settlements.view')->name('settlements.payments.date-resolution');
         Route::get('/settlements/preview', [TeamSettlementController::class, 'preview'])->middleware('permission:teams.settlements.manage')->name('settlements.preview');
         Route::post('/settlements/close', [TeamSettlementController::class, 'close'])->middleware('permission:teams.settlements.manage')->name('settlements.close');
         Route::post('/settlements/{settlement}/payments', [TeamSettlementController::class, 'submitPayment'])->middleware('permission:teams.settlements.view')->name('settlements.payments.store');
@@ -197,6 +240,7 @@ Route::middleware('auth')->group(function (): void {
             ->name('splits.index');
         Route::middleware('permission:teams.members.manage')->group(function (): void {
             Route::get('/members', [TeamMemberController::class, 'index'])->name('members.index');
+            Route::patch('/members/{member}/role', [TeamMemberController::class, 'updateRole'])->name('members.role.update');
             Route::delete('/members/{member}', [TeamMemberController::class, 'destroy'])->name('members.destroy');
         });
         Route::get('/roles', [\App\Http\Controllers\Teams\TeamRoleController::class, 'index'])
@@ -205,8 +249,9 @@ Route::middleware('auth')->group(function (): void {
         Route::patch('/roles/{role}', [\App\Http\Controllers\Teams\TeamRoleController::class, 'update'])
             ->middleware('permission:teams.members.manage')->name('roles.update');
         Route::get('/settings', [TeamContributionSettingController::class, 'index'])
-            ->middleware('permission:teams.contributions.settings.manage')
             ->name('settings.index');
+        Route::patch('/lifecycle', [\App\Http\Controllers\Teams\TeamLifecycleController::class, 'update'])
+            ->name('lifecycle.update');
         Route::middleware('permission:teams.invitations.manage')->group(function (): void {
             Route::post('/invitations', [TeamInvitationController::class, 'store'])->name('invitations.store');
             Route::post('/invitations/{invitation}/resend', [TeamInvitationController::class, 'resend'])->name('invitations.resend');
@@ -215,11 +260,13 @@ Route::middleware('auth')->group(function (): void {
     });
 
     Route::get('/projects', [ProjectController::class, 'index'])->middleware('projects.access')->name('projects.index');
+    Route::get('/projects/date-resolution', [ProjectController::class, 'creationDateResolution'])->name('projects.creation-date-resolution');
+    Route::get('/projects/{project}/project-date-resolution', [ProjectController::class, 'editDateResolution'])->name('projects.edit-date-resolution');
     Route::post('/projects', [ProjectController::class, 'store'])->name('projects.store');
     Route::patch('/projects/{project}', [ProjectController::class, 'update'])->name('projects.update');
     Route::delete('/projects/{project}', [ProjectController::class, 'destroy'])->name('projects.destroy');
     Route::middleware(['project.context', 'project.member'])->prefix('/projects/{project}')->name('projects.')->group(function (): void {
-        Route::get('/', ProjectDashboardController::class)->middleware('permission:dashboard.view')->name('show');
+        Route::get('/', ProjectDashboardController::class)->middleware(['permission:dashboard.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('show');
         Route::middleware('permission:projects.members.manage')->group(function (): void {
             Route::get('/members', [ProjectMemberController::class, 'index'])->name('members.index');
             Route::post('/members', [ProjectMemberController::class, 'store'])->name('members.store');
@@ -234,34 +281,44 @@ Route::middleware('auth')->group(function (): void {
             Route::patch('/roles/{role}', [ProjectRoleController::class, 'update'])->name('roles.update');
             Route::delete('/roles/{role}', [ProjectRoleController::class, 'destroy'])->name('roles.destroy');
         });
-        Route::middleware(\App\Http\Middleware\EnsureProjectFinanceWritable::class)->group(function (): void {
-            Route::get('/accounts', [ProjectAccountController::class, 'index'])->middleware('permission:accounts.view')->name('accounts.index');
-            Route::post('/accounts', [ProjectAccountController::class, 'store'])->middleware('permission:accounts.create')->name('accounts.store');
-            Route::put('/accounts/{account}', [ProjectAccountController::class, 'update'])->middleware('permission:accounts.update')->name('accounts.update');
-            Route::delete('/accounts/{account}', [ProjectAccountController::class, 'destroy'])->middleware('permission:accounts.delete')->name('accounts.destroy');
-            Route::get('/budgets', [ProjectBudgetController::class, 'index'])->middleware('permission:budgets.view')->name('budgets.index');
-            Route::post('/budgets', [ProjectBudgetController::class, 'store'])->middleware('permission:budgets.create')->name('budgets.store');
-            Route::put('/budgets/{budget}', [ProjectBudgetController::class, 'update'])->middleware('permission:budgets.update')->name('budgets.update');
-            Route::delete('/budgets/{budget}', [ProjectBudgetController::class, 'destroy'])->middleware('permission:budgets.delete')->name('budgets.destroy');
-            Route::get('/goals', [ProjectGoalController::class, 'index'])->middleware('permission:goals.view')->name('goals.index');
-            Route::post('/goals', [ProjectGoalController::class, 'store'])->middleware('permission:goals.create')->name('goals.store');
-            Route::put('/goals/{goal}', [ProjectGoalController::class, 'update'])->middleware('permission:goals.update')->name('goals.update');
-            Route::delete('/goals/{goal}', [ProjectGoalController::class, 'destroy'])->middleware('permission:goals.delete')->name('goals.destroy');
-            Route::post('/goals/{goal}/deposit', [ProjectGoalController::class, 'deposit'])->middleware('permission:goals.deposit')->name('goals.deposit');
-        });
-        Route::get('/reports', [ProjectReportController::class, 'index'])->middleware('permission:reports.categories.view')->name('reports.index');
+        Route::get('/accounts', [ProjectAccountController::class, 'index'])->middleware(['permission:accounts.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('accounts.index');
+        Route::post('/accounts', [ProjectAccountController::class, 'store'])->middleware(['permission:accounts.create', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('accounts.store');
+        Route::put('/accounts/{account}', [ProjectAccountController::class, 'update'])->middleware(['permission:accounts.update', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('accounts.update');
+        Route::delete('/accounts/{account}', [ProjectAccountController::class, 'destroy'])->middleware(['permission:accounts.delete', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('accounts.destroy');
+        Route::get('/budgets', [ProjectBudgetController::class, 'index'])->middleware(['permission:budgets.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('budgets.index');
+        Route::get('/budgets/date-resolution', [ProjectBudgetController::class, 'dateResolution'])->middleware('permission:budgets.view')->name('budgets.date-resolution');
+        Route::post('/budgets', [ProjectBudgetController::class, 'store'])->middleware(['permission:budgets.create', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('budgets.store');
+        Route::put('/budgets/{budget}', [ProjectBudgetController::class, 'update'])->middleware(['permission:budgets.update', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('budgets.update');
+        Route::delete('/budgets/{budget}', [ProjectBudgetController::class, 'destroy'])->middleware(['permission:budgets.delete', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('budgets.destroy');
+        Route::get('/goals', [ProjectGoalController::class, 'index'])->middleware(['permission:goals.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('goals.index');
+        Route::get('/goals/date-resolution', [ProjectGoalController::class, 'dateResolution'])->middleware('permission:goals.view')->name('goals.date-resolution');
+        Route::post('/goals', [ProjectGoalController::class, 'store'])->middleware(['permission:goals.create', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('goals.store');
+        Route::put('/goals/{goal}', [ProjectGoalController::class, 'update'])->middleware(['permission:goals.update', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('goals.update');
+        Route::delete('/goals/{goal}', [ProjectGoalController::class, 'destroy'])->middleware(['permission:goals.delete', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('goals.destroy');
+        Route::post('/goals/{goal}/deposit', [ProjectGoalController::class, 'deposit'])->middleware(['permission:goals.deposit', \App\Http\Middleware\EnsureProjectFinanceWritable::class])->name('goals.deposit');
+        Route::get('/reports', [ProjectReportController::class, 'index'])->middleware(['permission:reports.categories.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.index');
+        Route::get('/reports/export', [ProjectReportController::class, 'export'])->middleware(['permission:reports.categories.view', 'permission:reports.export', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.export');
+        Route::get('/reports/hub', [ProjectReportController::class, 'hub'])->middleware(['permission:reports.categories.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.hub');
+        Route::get('/reports/accounts/export', [ProjectReportController::class, 'accountExport'])->middleware(['permission:reports.categories.view', 'permission:accounts.view', 'permission:reports.export', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.accounts.export');
+        Route::get('/reports/accounts', [ProjectReportController::class, 'accounts'])->middleware(['permission:reports.categories.view', 'permission:accounts.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.accounts');
+        Route::get('/reports/budgets/export', [ProjectBudgetController::class, 'reportExport'])->middleware(['permission:reports.categories.view', 'permission:budgets.view', 'permission:reports.export', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.budgets.export');
+        Route::get('/reports/budgets', [ProjectBudgetController::class, 'report'])->middleware(['permission:reports.categories.view', 'permission:budgets.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.budgets');
+        Route::get('/reports/analysis/{view}', [ProjectReportController::class, 'analysis'])->middleware(['permission:reports.categories.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.analysis');
+        Route::get('/reports/transactions/{kind}/export', [ProjectReportController::class, 'transactionExport'])->middleware(['permission:reports.categories.view', 'permission:transactions.view', 'permission:reports.export', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.transactions.export');
+        Route::get('/reports/transactions/{kind}', [ProjectReportController::class, 'transactionReport'])->middleware(['permission:reports.categories.view', 'permission:transactions.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('reports.transactions');
         Route::get('/mapping-status', \App\Http\Controllers\Projects\ProjectMappingStatusController::class)
-            ->middleware('permission:reports.categories.view')
+            ->middleware(['permission:reports.categories.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])
             ->name('mapping-status.index');
         Route::get('/settings', [ProjectController::class, 'settings'])->middleware('permission:projects.update')->name('settings.index');
         Route::patch('/settings', [ProjectController::class, 'updateSettings'])->middleware('permission:projects.update')->name('settings.update');
-        Route::get('/transactions', [ProjectTransactionController::class, 'index'])->middleware('permission:transactions.view')->name('transactions.index');
+        Route::get('/date-resolution', [ProjectTransactionController::class, 'dateResolution'])->middleware('permission:transactions.view')->name('date-resolution');
+        Route::get('/transactions', [ProjectTransactionController::class, 'index'])->middleware(['permission:transactions.view', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('transactions.index');
         Route::post('/transactions', [ProjectTransactionController::class, 'store'])->middleware('permission:transactions.create')->name('transactions.store');
         Route::post('/transactions/import/preview', [TransactionImportBatchController::class, 'previewProject'])->middleware('permission:transactions.import')->name('transactions.import.preview');
         Route::get('/transactions/import/{batch}', [TransactionImportBatchController::class, 'showProject'])->middleware('permission:transactions.import')->name('transactions.import.show');
         Route::post('/transactions/import/{batch}/commit', [TransactionImportBatchController::class, 'commitProject'])->middleware('permission:transactions.import')->name('transactions.import.commit');
-        Route::get('/transactions/import-template', [ProjectTransactionController::class, 'importTemplate'])->middleware('permission:transactions.import')->name('transactions.import-template');
-        Route::get('/transactions/export', [ProjectTransactionController::class, 'export'])->middleware('permission:transactions.export')->name('transactions.export');
+        Route::get('/transactions/import-template', [ProjectTransactionController::class, 'importTemplate'])->middleware(['permission:transactions.import', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('transactions.import-template');
+        Route::get('/transactions/export', [ProjectTransactionController::class, 'export'])->middleware(['permission:transactions.export', \App\Http\Middleware\ReadProjectFinanceSnapshot::class])->name('transactions.export');
         Route::put('/transactions/{transaction}', [ProjectTransactionController::class, 'update'])->middleware('permission:transactions.update')->name('transactions.update');
         Route::delete('/transactions/{transaction}', [ProjectTransactionController::class, 'destroy'])->middleware('permission:transactions.delete')->name('transactions.destroy');
         Route::post('/transactions/{transaction}/pay', [ProjectTransactionController::class, 'pay'])->middleware('permission:transactions.pay')->name('transactions.pay');
@@ -285,6 +342,9 @@ Route::middleware('auth')->group(function (): void {
         Route::get('/category-mappings', [OrganizationCategoryMappingController::class, 'index'])
             ->middleware('permission:categories.update')
             ->name('category-mappings.index');
+        Route::get('/category-mappings/date-resolution', [OrganizationCategoryMappingController::class, 'dateResolution'])
+            ->middleware('permission:categories.update')
+            ->name('category-mappings.date-resolution');
         Route::post('/category-mappings', [OrganizationCategoryMappingController::class, 'store'])
             ->middleware('permission:categories.update')
             ->name('category-mappings.store');
@@ -309,7 +369,11 @@ Route::middleware('auth')->group(function (): void {
     // The roll-up permission grants aggregate access without granting project access.
     Route::get('/organizations/{organization}/roll-up-report', [OrganizationRollUpReportController::class, 'index'])
         ->middleware('organization.context')->name('organizations.roll-up-report.index');
+    Route::get('/organizations/{organization}/roll-up-report/export', \App\Http\Controllers\Organizations\RollUpReportExportController::class)
+        ->middleware('organization.context')->name('organizations.roll-up-report.export');
     Route::middleware('organization.context')->prefix('/organizations/{organization}')->name('organizations.')->group(function (): void {
+        Route::get('/profile', [\App\Http\Controllers\Organizations\OrganizationProfileController::class, 'show'])->name('profile.show');
+        Route::patch('/profile', [\App\Http\Controllers\Organizations\OrganizationProfileController::class, 'update'])->name('profile.update');
         Route::get('/settings', [\App\Http\Controllers\Organizations\OrganizationSettingsController::class, 'index'])->name('settings.index');
         Route::patch('/settings', [\App\Http\Controllers\Organizations\OrganizationSettingsController::class, 'update'])->name('settings.update');
         Route::get('/members', [OrganizationMemberController::class, 'index'])->name('members.index');
@@ -322,23 +386,23 @@ Route::middleware('auth')->group(function (): void {
         Route::post('/roles', [OrganizationRoleController::class, 'store'])->middleware('permission:organizations.roles.manage')->name('roles.store');
         Route::patch('/roles/{role}', [OrganizationRoleController::class, 'update'])->middleware('permission:organizations.roles.manage')->name('roles.update');
         Route::delete('/roles/{role}', [OrganizationRoleController::class, 'destroy'])->middleware('permission:organizations.roles.manage')->name('roles.destroy');
-        Route::get('/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'index'])->middleware('permission:accounts.view')->name('accounts.index');
+        Route::get('/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'index'])->middleware(['permission:accounts.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('accounts.index');
         Route::post('/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'store'])->middleware('permission:accounts.create')->name('accounts.store');
-        Route::get('/accounts/{account}', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'show'])->withTrashed()->middleware(['permission:accounts.view', 'permission:transactions.view'])->name('accounts.show');
-        Route::get('/reports/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountReportController::class, 'index'])->middleware('permission:reports.accounts.view')->name('reports.accounts');
-        Route::get('/reports', [ReportController::class, 'index'])->middleware('permission:reports.view')->name('reports.index');
-        Route::get('/reports/export/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountReportController::class, 'export'])->middleware(['permission:reports.accounts.view', 'permission:reports.export'])->name('reports.accounts.export');
-        Route::get('/reports/monthly', [ReportController::class, 'monthly'])->middleware('permission:reports.monthly.view')->name('reports.monthly');
-        Route::get('/reports/income-vs-expense', [ReportController::class, 'incomeVsExpense'])->middleware('permission:reports.income-vs-expense.view')->name('reports.income-vs-expense');
-        Route::get('/reports/categories', [ReportController::class, 'categories'])->middleware('permission:reports.categories.view')->name('reports.categories');
-        Route::get('/reports/transactions', [ReportController::class, 'transactions'])->middleware('permission:reports.transactions.view')->name('reports.transactions');
-        Route::get('/reports/income', [ReportController::class, 'income'])->middleware('permission:reports.transactions.view')->name('reports.income');
-        Route::get('/reports/expense', [ReportController::class, 'expense'])->middleware('permission:reports.transactions.view')->name('reports.expense');
-        Route::get('/reports/upcoming-income', [ReportController::class, 'upcomingIncome'])->middleware('permission:reports.transactions.view')->name('reports.upcoming-income');
-        Route::get('/reports/upcoming-expense', [ReportController::class, 'upcomingExpense'])->middleware('permission:reports.transactions.view')->name('reports.upcoming-expense');
-        Route::get('/reports/export/{report}', \App\Http\Controllers\Organizations\OrganizationAggregateReportExportController::class)->whereIn('report', ['monthly', 'income-vs-expense', 'categories', 'transactions', 'income', 'expense', 'upcoming-income', 'upcoming-expense'])->middleware('permission:reports.export')->name('reports.export');
-        Route::get('/calendar', [\App\Http\Controllers\Organizations\OrganizationCalendarController::class, 'index'])->middleware('permission:calendar.view')->name('calendar.index');
-        Route::get('/calendar/events', [\App\Http\Controllers\Organizations\OrganizationCalendarController::class, 'events'])->middleware('permission:calendar.view')->name('calendar.events');
+        Route::get('/accounts/{account}', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'show'])->withTrashed()->middleware(['permission:accounts.view', 'permission:transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('accounts.show');
+        Route::get('/reports/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountReportController::class, 'index'])->middleware(['permission:reports.accounts.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.accounts');
+        Route::get('/reports', [ReportController::class, 'index'])->middleware(['permission:reports.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.index');
+        Route::get('/reports/export/accounts', [\App\Http\Controllers\Organizations\OrganizationAccountReportController::class, 'export'])->middleware(['permission:reports.accounts.view', 'permission:reports.export', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.accounts.export');
+        Route::get('/reports/monthly', [ReportController::class, 'monthly'])->middleware(['permission:reports.monthly.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.monthly');
+        Route::get('/reports/income-vs-expense', [ReportController::class, 'incomeVsExpense'])->middleware(['permission:reports.income-vs-expense.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.income-vs-expense');
+        Route::get('/reports/categories', [ReportController::class, 'categories'])->middleware(['permission:reports.categories.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.categories');
+        Route::get('/reports/transactions', [ReportController::class, 'transactions'])->middleware(['permission:reports.transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.transactions');
+        Route::get('/reports/income', [ReportController::class, 'income'])->middleware(['permission:reports.transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.income');
+        Route::get('/reports/expense', [ReportController::class, 'expense'])->middleware(['permission:reports.transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.expense');
+        Route::get('/reports/upcoming-income', [ReportController::class, 'upcomingIncome'])->middleware(['permission:reports.transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.upcoming-income');
+        Route::get('/reports/upcoming-expense', [ReportController::class, 'upcomingExpense'])->middleware(['permission:reports.transactions.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.upcoming-expense');
+        Route::get('/reports/export/{report}', \App\Http\Controllers\Organizations\OrganizationAggregateReportExportController::class)->whereIn('report', ['monthly', 'income-vs-expense', 'categories', 'transactions', 'income', 'expense', 'upcoming-income', 'upcoming-expense'])->middleware(['permission:reports.export', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('reports.export');
+        Route::get('/calendar', [\App\Http\Controllers\Organizations\OrganizationCalendarController::class, 'index'])->middleware(['permission:calendar.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('calendar.index');
+        Route::get('/calendar/events', [\App\Http\Controllers\Organizations\OrganizationCalendarController::class, 'events'])->middleware(['permission:calendar.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('calendar.events');
         Route::put('/accounts/{account}', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'update'])->middleware('permission:accounts.update')->name('accounts.update');
         Route::delete('/accounts/{account}', [\App\Http\Controllers\Organizations\OrganizationAccountController::class, 'destroy'])->middleware('permission:accounts.delete')->name('accounts.destroy');
         Route::get('/categories', [\App\Http\Controllers\Organizations\OrganizationCategoryController::class, 'index'])->middleware('permission:categories.view')->name('categories.index');
@@ -348,22 +412,26 @@ Route::middleware('auth')->group(function (): void {
         Route::post('/sub-categories', [\App\Http\Controllers\Organizations\OrganizationCategoryController::class, 'storeSubCategory'])->middleware('permission:categories.create')->name('sub-categories.store');
         Route::put('/sub-categories/{subCategory}', [\App\Http\Controllers\Organizations\OrganizationCategoryController::class, 'updateSubCategory'])->middleware('permission:categories.update')->name('sub-categories.update');
         Route::delete('/sub-categories/{subCategory}', [\App\Http\Controllers\Organizations\OrganizationCategoryController::class, 'destroySubCategory'])->middleware('permission:categories.delete')->name('sub-categories.destroy');
-        Route::get('/budgets', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'index'])->middleware('permission:budgets.view')->name('budgets.index');
+        Route::get('/budgets', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'index'])->middleware(['permission:budgets.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('budgets.index');
+        Route::get('/budgets/date-resolution', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'dateResolution'])->middleware('permission:budgets.view')->name('budgets.date-resolution');
         Route::post('/budgets', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'store'])->middleware('permission:budgets.create')->name('budgets.store');
         Route::put('/budgets/{budget}', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'update'])->middleware('permission:budgets.update')->name('budgets.update');
         Route::delete('/budgets/{budget}', [\App\Http\Controllers\Organizations\OrganizationBudgetController::class, 'destroy'])->middleware('permission:budgets.delete')->name('budgets.destroy');
-        Route::get('/goals', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'index'])->middleware('permission:goals.view')->name('goals.index');
+        Route::get('/goals', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'index'])->middleware(['permission:goals.view', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('goals.index');
+        Route::get('/goals/date-resolution', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'dateResolution'])->middleware('permission:goals.view')->name('goals.date-resolution');
         Route::post('/goals', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'store'])->middleware('permission:goals.create')->name('goals.store');
         Route::put('/goals/{goal}', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'update'])->middleware('permission:goals.update')->name('goals.update');
         Route::delete('/goals/{goal}', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'destroy'])->middleware('permission:goals.delete')->name('goals.destroy');
         Route::post('/goals/{goal}/deposit', [\App\Http\Controllers\Organizations\OrganizationGoalController::class, 'deposit'])->middleware('permission:goals.deposit')->name('goals.deposit');
     });
+    Route::get('/organizations/{organization}/date-resolution', [OrganizationTransactionController::class, 'dateResolution'])
+        ->middleware('organization.context')->name('organizations.date-resolution');
     Route::get('/organizations/{organization}/transactions', [OrganizationTransactionController::class, 'index'])
-        ->middleware('organization.context')
+        ->middleware(['organization.context', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])
         ->defaults('module', 'transactions')
         ->name('organizations.transactions.index');
     Route::get('/organizations/{organization}/transactions/export', [OrganizationTransactionController::class, 'export'])
-        ->middleware('organization.context')->name('organizations.transactions.export');
+        ->middleware(['organization.context', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('organizations.transactions.export');
     Route::post('/organizations/{organization}/transactions', [OrganizationTransactionController::class, 'store'])
         ->middleware('organization.context')
         ->name('organizations.transactions.store');
@@ -376,7 +444,7 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/organizations/{organization}/transactions/import/preview', [TransactionImportBatchController::class, 'previewOrganization'])
         ->middleware('organization.context')->name('organizations.transactions.import.preview');
     Route::get('/organizations/{organization}/transactions/import-template', [TransactionImportBatchController::class, 'templateOrganization'])
-        ->middleware('organization.context')->name('organizations.transactions.import-template');
+        ->middleware(['organization.context', \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class])->name('organizations.transactions.import-template');
     Route::get('/organizations/{organization}/transactions/import/{batch}', [TransactionImportBatchController::class, 'showOrganization'])
         ->middleware('organization.context')->name('organizations.transactions.import.show');
     Route::post('/organizations/{organization}/transactions/import/{batch}/commit', [TransactionImportBatchController::class, 'commitOrganization'])

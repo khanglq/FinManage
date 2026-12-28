@@ -26,6 +26,15 @@ class ProjectMembershipTest extends TestCase
         $this->assertFalse($projects->contains($projectB));
     }
 
+    public function test_report_pages_and_exports_do_not_inherit_access_to_another_project(): void
+    {
+        [, $other, $member] = $this->projectFixture();
+        $base = '/projects/'.$other->code.'/reports';
+        foreach (['/hub', '/analysis/monthly', '/transactions/all', '/transactions/all/export', '/accounts', '/accounts/export', '/budgets', '/budgets/export'] as $path) {
+            $this->actingAs($member)->get($base.$path)->assertNotFound();
+        }
+    }
+
     public function test_project_access_reads_finance_scope_assignment(): void
     {
         $owner = User::factory()->create();

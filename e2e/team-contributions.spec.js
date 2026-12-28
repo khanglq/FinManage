@@ -8,6 +8,7 @@ if (!laravelLog || !path.isAbsolute(laravelLog)) {
     throw new Error('Set E2E_LARAVEL_LOG to the prepared target application log.');
 }
 const contributionDate = '2026-07-06';
+test.use({ actionTimeout: 15000 });
 
 test.describe.serial('team contribution workflow', () => {
     test.setTimeout(480000);
@@ -88,20 +89,16 @@ test.describe.serial('team contribution workflow', () => {
         await expect(page.getByTestId('team-contribution-table')).toContainText(/Đội nhóm ghi nhận|team recorded/i);
 
         await page.goto(`/teams/${teamId}/reports`);
-        await expect(page.getByTestId('team-report-transactions')).toContainText(/125[,.]000/);
-        await expect(page.getByTestId('team-report-transactions')).toContainText(/50[,.]000/);
-        await expect(page.getByTestId('team-report-transactions')).not.toContainText(/75[,.]000/);
+        await expect(page.getByTestId('team-report-transactions')).toContainText(/125\s+VND/);
+        await expect(page.getByTestId('team-report-transactions')).toContainText(/50\s+VND/);
+        await expect(page.getByTestId('team-report-transactions')).not.toContainText(/75\s+VND/);
 
         await loginAs(page, 'user@example.test');
         await page.goto(`/personal/finance/transactions?search=${encodeURIComponent(teamName)}`);
         await expect(page.getByTestId('personal-transaction-table').getByRole('row').filter({ hasText: teamName })).toHaveCount(2);
 
         await page.goto('/personal/finance/contributions');
-        let contributionRows = page.getByTestId('personal-contribution-table').getByRole('row').filter({ hasText: teamName });
-        if (await contributionRows.count() !== 3) {
-            await page.getByRole('navigation', { name: /Phân trang|Pagination/i }).getByRole('link', { name: /Sau|Next/i }).click();
-            contributionRows = page.getByTestId('personal-contribution-table').getByRole('row').filter({ hasText: teamName });
-        }
+        const contributionRows = page.getByTestId('personal-contribution-table').getByRole('row').filter({ hasText: teamName });
         await expect(contributionRows).toHaveCount(3);
         await expect(contributionRows.filter({ hasText: rejectionReason })).toContainText(/Từ chối|Rejected/i);
     });
@@ -113,6 +110,8 @@ async function createTeam(page, teamName) {
     const form = page.getByTestId('team-form-modal');
     await form.getByTestId('team-name').fill(teamName);
     await form.getByTestId('team-code').fill(`CONTRIB-${uniqueSuffix()}`);
+    await form.getByTestId('modal-primary-action').click();
+    await expect(form.getByTestId('scope-creation-review')).toBeVisible();
     const response = waitForAction(page, '/teams', 'POST');
     await form.getByTestId('modal-primary-action').click();
     await response;

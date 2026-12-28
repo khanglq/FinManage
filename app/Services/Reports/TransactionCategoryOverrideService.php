@@ -7,7 +7,8 @@ use App\Models\SubCategory;
 use App\Models\Transaction;
 use App\Models\TransactionCategoryOverride;
 use App\Models\User;
-use Illuminate\Support\Facades\DB;
+use App\Services\Scopes\ScopeWriteFence;
+use Illuminate\Validation\ValidationException;
 
 final class TransactionCategoryOverrideService
 {
@@ -25,9 +26,13 @@ final class TransactionCategoryOverrideService
         ?string $reason = null,
     ): TransactionCategoryOverride {
         $this->revisions->validateReason($reason);
-        return DB::transaction(function () use ($transaction, $targetScope, $target, $actor, $reason): TransactionCategoryOverride {
+        $sourceScopeId = (int) $transaction->finance_scope_id;
+        return app(ScopeWriteFence::class)->run([(int) $targetScope->id, $sourceScopeId], function () use ($transaction, $targetScope, $target, $actor, $reason, $sourceScopeId): TransactionCategoryOverride {
             $this->scopeLock->acquire($targetScope);
             $transaction = Transaction::query()->lockForUpdate()->findOrFail($transaction->id);
+            if ((int) $transaction->finance_scope_id !== $sourceScopeId) {
+                throw ValidationException::withMessages(['transaction' => __('lang.transaction_scope_transfer_unavailable')]);
+            }
             $this->scopeValidator->assertTransactionCanRollUp($transaction, $targetScope);
             $this->scopeValidator->assertTargetSubCategoryBelongsToScope($target, $targetScope);
             $this->scopeValidator->assertTransactionDirection($transaction, $target);
@@ -52,9 +57,13 @@ final class TransactionCategoryOverrideService
     public function clearOverride(Transaction $transaction, FinanceScope $targetScope, User $actor, ?string $reason = null): void
     {
         $this->revisions->validateReason($reason);
-        DB::transaction(function () use ($transaction, $targetScope, $actor, $reason): void {
+        $sourceScopeId = (int) $transaction->finance_scope_id;
+        app(ScopeWriteFence::class)->run([(int) $targetScope->id, $sourceScopeId], function () use ($transaction, $targetScope, $actor, $reason, $sourceScopeId): void {
             $this->scopeLock->acquire($targetScope);
             $transaction = Transaction::query()->lockForUpdate()->findOrFail($transaction->id);
+            if ((int) $transaction->finance_scope_id !== $sourceScopeId) {
+                throw ValidationException::withMessages(['transaction' => __('lang.transaction_scope_transfer_unavailable')]);
+            }
             $this->scopeValidator->assertTransactionCanRollUp($transaction, $targetScope);
             $override = TransactionCategoryOverride::query()->where('transaction_id', $transaction->id)
                 ->where('target_scope_id', $targetScope->id)->lockForUpdate()->first();

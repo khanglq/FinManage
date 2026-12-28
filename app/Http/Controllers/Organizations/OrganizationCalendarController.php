@@ -29,15 +29,15 @@ class OrganizationCalendarController extends Controller
     {
         $dates = $request->validate(['start' => ['nullable', 'date_format:Y-m-d'], 'end' => ['nullable', 'date_format:Y-m-d']]);
         $query = Transaction::query()->forFinanceScope($organization)->with(['account', 'subCategory.category'])
-            ->when(! empty($dates['start']), fn ($query) => $query->whereDate('transaction_date', '>=', $dates['start']))
-            ->when(! empty($dates['end']), fn ($query) => $query->whereDate('transaction_date', '<=', $dates['end']))
+            ->when(! empty($dates['start']), fn ($query) => $query->whereEffectiveDate('>=', $dates['start']))
+            ->when(! empty($dates['end']), fn ($query) => $query->whereEffectiveDate('<=', $dates['end']))
             ->orderBy('transaction_date')->orderBy('id');
         $categories->includingArchived()->applyToTransactions($query, $request->user(), FinanceContext::organization($organization));
 
         return $query->get()->map(fn (Transaction $transaction): array => [
             'id' => $transaction->id,
             'title' => $transaction->name,
-            'start' => $transaction->transaction_date->toDateString(),
+            'start' => $transaction->effectiveDate()?->toDateString(),
             'amount' => $transaction->amount,
             'currency' => app(TransactionCurrencyReader::class)->resolve($transaction) ?? 'UNKNOWN',
             'type' => $transaction->type,

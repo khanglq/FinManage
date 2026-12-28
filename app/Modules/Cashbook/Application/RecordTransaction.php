@@ -23,6 +23,7 @@ use App\Services\Finance\TransactionStateGuard;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Projects\ProjectAccessService;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Projects\ProjectScopeWriteLock;
 use App\Services\Scopes\ScopeAccessService;
 use App\Services\TransactionReceiptService;
 use Illuminate\Support\Arr;
@@ -51,8 +52,7 @@ class RecordTransaction
 
     private function lockProjectTransaction(User $actor, Project $project, Transaction $transaction, string $permission): Transaction
     {
-        $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-        $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+        [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project);
         app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
         $guard = app(ImportAuthorizationSnapshotGuard::class);
         $grants = $guard->lockAndVerify($actor, (int) $scope->id, 'transaction');
@@ -105,9 +105,9 @@ class RecordTransaction
         return $transaction;
     }
 
-    public function pay(User $actor, FinanceScope $organization, Transaction $transaction, ?int $accountId = null, ?string $paymentDate = null): Transaction
+    public function pay(User $actor, FinanceScope $organization, Transaction $transaction, ?int $accountId = null, ?string $paymentDate = null, mixed $expectedSettingsVersion = null, bool $checkSettingsVersion = false, array $dateResolutions = []): Transaction
     {
-        return DB::transaction(function () use ($actor, $organization, $transaction, $accountId, $paymentDate): Transaction {
+        return DB::transaction(function () use ($actor, $organization, $transaction, $accountId, $paymentDate, $expectedSettingsVersion, $checkSettingsVersion, $dateResolutions): Transaction {
             $organization = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
             $this->authorize($actor, $organization, 'transactions.pay');
             $guard = app(ImportAuthorizationSnapshotGuard::class);
@@ -120,15 +120,14 @@ class RecordTransaction
             app(CategoryScopeService::class)->authorizeTransaction($actor, $transaction, FinanceContext::organization($organization));
 
             return app(SettleScheduledTransaction::class)->handle($transaction,
-                Account::query()->where('finance_scope_id', $organization->id), $accountId, $paymentDate);
+                Account::query()->where('finance_scope_id', $organization->id), $accountId, $paymentDate, $expectedSettingsVersion, $checkSettingsVersion, $dateResolutions);
         });
     }
 
-    public function handleProject(User $actor, Project $project, array $data, ?Transaction $existing = null): Transaction
+    public function handleProject(User $actor, Project $project, array $data, ?Transaction $existing = null, mixed $expectedSettingsVersion = null, bool $checkSettingsVersion = false): Transaction
     {
-        return DB::transaction(function () use ($actor, $project, $data, $existing): Transaction {
-            $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+        return DB::transaction(function () use ($actor, $project, $data, $existing, $expectedSettingsVersion, $checkSettingsVersion): Transaction {
+            [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project);
             app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
             $permission = $existing ? 'transactions.update' : 'transactions.create';
             $activeMember = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
@@ -138,6 +137,8 @@ class RecordTransaction
             $guard = app(ImportAuthorizationSnapshotGuard::class);
             $grants = $guard->lockAndVerify($actor, (int) $scope->id, 'sub_category_id');
             abort_unless(app(ScopedPermissionReadLock::class)->allows($actor, $scope, $permission), 403);
+            if ($checkSettingsVersion) app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)
+                ->assertCurrent((int) $scope->id, $expectedSettingsVersion);
             if ($existing) {
                 $existing = Transaction::query()->where('project_id', $project->id)
                     ->where('finance_scope_id', $scope->id)->lockForUpdate()->findOrFail($existing->id);
@@ -185,15 +186,17 @@ class RecordTransaction
                 'project_id' => $project->id,
                 'account_id' => $account->id,
                 'sub_category_id' => $leaf->id,
+                'transaction_date' => $type->isUpcoming() ? null : $data['transaction_date'],
                 'status' => $type->isUpcoming() ? 'upcoming' : 'settled',
             ];
             if ($existing) {
-                $existing->update($attributes);
+                $existing->chooseDateResolutions($data['date_resolutions'] ?? [])->update($attributes);
                 $transaction = $existing->refresh();
             } else {
                 $transaction = Transaction::recordForCurrency(
                     $data['expected_account_currency'] ?? $account->currency,
                     [...$attributes, 'created_by_user_id' => $actor->id],
+                    $data['date_resolutions'] ?? [],
                 );
             }
 
@@ -211,9 +214,9 @@ class RecordTransaction
         abort_unless(app(ScopeAccessService::class)->canAccess($actor, $organization) && $allowed, 403);
     }
 
-    public function handle(User $actor, FinanceScope $organization, array $data, ?Transaction $existing = null): Transaction
+    public function handle(User $actor, FinanceScope $organization, array $data, ?Transaction $existing = null, mixed $expectedSettingsVersion = null, bool $checkSettingsVersion = false): Transaction
     {
-        return DB::transaction(function () use ($actor, $organization, $data, $existing): Transaction {
+        return DB::transaction(function () use ($actor, $organization, $data, $existing, $expectedSettingsVersion, $checkSettingsVersion): Transaction {
             $organization = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
             $permission = $existing ? 'transactions.update' : 'transactions.create';
             $this->authorize($actor, $organization, $permission);
@@ -224,6 +227,8 @@ class RecordTransaction
                 ->where('user_id', $actor->id)->where('status', 'active')->exists()
                 && $permissionLock->allows($actor, $organization, $permission);
             abort_unless($scopeAllowed, 403);
+            if ($checkSettingsVersion) app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)
+                ->assertCurrent((int) $organization->id, $expectedSettingsVersion);
             if ($existing) {
                 $existing = Transaction::query()->where('finance_scope_id', $organization->id)
                     ->whereNull('project_id')->lockForUpdate()->findOrFail($existing->id);
@@ -261,14 +266,15 @@ class RecordTransaction
                 'finance_scope_id' => $organization->id,
                 'project_id' => null,
                 'sub_category_id' => $leaf->id,
+                'transaction_date' => $type->isUpcoming() ? null : $data['transaction_date'],
                 'status' => $type->isUpcoming() ? 'upcoming' : 'settled',
             ];
             if ($existing) {
-                $existing->update($attributes);
+                $existing->chooseDateResolutions($data['date_resolutions'] ?? [])->update($attributes);
                 $transaction = $existing->refresh();
             } else {
                 $transaction = Transaction::recordForCurrency($data['expected_account_currency'] ?? $account->currency,
-                    [...$attributes, 'created_by_user_id' => $actor->id]);
+                    [...$attributes, 'created_by_user_id' => $actor->id], $data['date_resolutions'] ?? []);
             }
 
             return app(TransactionReceiptService::class)->store($transaction, $data['receipt'] ?? null);

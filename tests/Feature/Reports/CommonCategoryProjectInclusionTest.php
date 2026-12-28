@@ -45,13 +45,13 @@ class CommonCategoryProjectInclusionTest extends TestCase
     public function test_common_category_report_counts_only_settled_income_and_expense(): void
     {
         $fixture = $this->fixture();
-        $account = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'currency' => 'VND', 'name' => 'Report wallet', 'opening_balance' => '0']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'currency' => 'VND', 'name' => 'Report wallet', 'opening_balance' => '0']);
         foreach (['pending_confirmation', 'rejected'] as $status) {
             $item = $this->transaction($fixture['user'], $account, $status, '1000', TransactionType::Income->value, null, $fixture['commonSub']);
             $item->update(['status' => $status]);
         }
         $this->transaction($fixture['user'], $account, 'Upcoming', '1000', TransactionType::UpcomingIncome->value, null, $fixture['commonSub']);
-        $projectAccount = Account::create(['finance_scope_id' => $fixture['project']->finance_scope_id, 'created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'currency' => 'VND', 'name' => 'Project report wallet', 'opening_balance' => '0']);
+        $projectAccount = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $fixture['project']->finance_scope_id, 'created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'currency' => 'VND', 'name' => 'Project report wallet', 'opening_balance' => '0']);
         $pendingProject = $this->transaction($fixture['user'], $projectAccount, 'Project pending', '1000', TransactionType::Expense->value, $fixture['project'], null, $fixture['projectSub']);
         $pendingProject->update(['status' => 'pending_confirmation']);
         $this->transaction($fixture['user'], $projectAccount, 'Project upcoming', '1000', TransactionType::UpcomingExpense->value, $fixture['project'], null, $fixture['projectSub']);
@@ -68,8 +68,9 @@ class CommonCategoryProjectInclusionTest extends TestCase
     public function test_common_category_report_never_adds_distinct_currencies_together(): void
     {
         $fixture = $this->fixture(includeDefaultTransactions: false);
-        $vnd = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'VND wallet', 'currency' => 'VND']);
-        $usd = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'USD wallet', 'currency' => 'USD']);
+        $vnd = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'VND wallet', 'currency' => 'VND']);
+        $vnd->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'USD wallet', 'currency' => 'USD']);
         $this->transaction($fixture['user'], $vnd, 'VND income', '100.000', TransactionType::Income->value, null, $fixture['commonSub']);
         $this->transaction($fixture['user'], $usd, 'USD income', '10.250', TransactionType::Income->value, null, $fixture['commonSub']);
         $this->actingAs($fixture['user'])->get('/organizations/default-organization/reports/categories?scope=global_only')
@@ -89,7 +90,7 @@ class CommonCategoryProjectInclusionTest extends TestCase
     public function test_unknown_currencies_are_not_summed_together(): void
     {
         $fixture = $this->fixture(includeDefaultTransactions: false);
-        $account = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'Unknown snapshot wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'name' => 'Unknown snapshot wallet', 'currency' => 'VND']);
         $this->transaction($fixture['user'], $account, 'Unknown first', '20.000', TransactionType::Income->value, null, $fixture['commonSub']);
         $this->transaction($fixture['user'], $account, 'Unknown second', '30.000', TransactionType::Income->value, null, $fixture['commonSub']);
         Transaction::query()->where('account_id', $account->id)->update(['currency_snapshot' => null]);
@@ -126,7 +127,8 @@ class CommonCategoryProjectInclusionTest extends TestCase
     public function test_common_category_report_keeps_decimal_precision_for_large_amounts(): void
     {
         $fixture = $this->fixture(includeDefaultTransactions: false);
-        $account = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'currency' => 'USD', 'name' => 'Large Wallet']);
+        app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->getOrCreate()->update(['currency_code' => 'USD']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $fixture['user']->id, 'currency' => 'USD', 'name' => 'Large Wallet']);
 
         for ($i = 1; $i <= 61; $i++) {
             $this->transaction(
@@ -210,10 +212,10 @@ class CommonCategoryProjectInclusionTest extends TestCase
         ]);
         \App\Models\FinanceScopeMember::create(['finance_scope_id' => $projectWithoutReportPermission->finance_scope_id, 'user_id' => $user->id, 'status' => 'active']);
 
-        $globalAccount = Account::create(['finance_scope_id' => $organization->id, 'created_by_user_id' => $user->id, 'currency' => 'VND', 'name' => 'Global Wallet']);
-        $projectAccount = Account::create(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id, 'currency' => 'VND', 'name' => 'Project Wallet']);
-        $inaccessibleAccount = Account::create(['finance_scope_id' => $inaccessibleProject->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $inaccessibleProject->id, 'currency' => 'VND', 'name' => 'Project B Wallet']);
-        $noReportAccount = Account::create(['finance_scope_id' => $projectWithoutReportPermission->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $projectWithoutReportPermission->id, 'currency' => 'VND', 'name' => 'Project C Wallet']);
+        $globalAccount = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $organization->id, 'created_by_user_id' => $user->id, 'currency' => 'VND', 'name' => 'Global Wallet']);
+        $projectAccount = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id, 'currency' => 'VND', 'name' => 'Project Wallet']);
+        $inaccessibleAccount = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $inaccessibleProject->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $inaccessibleProject->id, 'currency' => 'VND', 'name' => 'Project B Wallet']);
+        $noReportAccount = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $projectWithoutReportPermission->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $projectWithoutReportPermission->id, 'currency' => 'VND', 'name' => 'Project C Wallet']);
 
         if ($includeDefaultTransactions) {
             $this->transaction($user, $globalAccount, 'Organization expense', '100.000', TransactionType::Expense->value, null, $commonSub);
@@ -270,7 +272,7 @@ class CommonCategoryProjectInclusionTest extends TestCase
         ?SubCategory $commonSubCategory,
         ?SubCategory $projectSubCategory = null,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $user->id,
             'project_id' => $project?->id,
             'finance_scope_id' => $project?->finance_scope_id ?? $account->finance_scope_id,

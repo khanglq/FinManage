@@ -20,6 +20,8 @@ test.describe('team invitation management', () => {
         await form.getByTestId('team-name').fill(uniqueName('Code Original'));
         await form.getByTestId('team-code').fill(code);
         await form.getByTestId('modal-primary-action').click();
+        await expect(form.getByTestId('scope-creation-review')).toBeVisible();
+        await form.getByTestId('modal-primary-action').click();
         await page.waitForURL(/\/teams\/[a-z][a-z0-9_-]*$/);
 
         await page.goto('/teams');
@@ -28,8 +30,12 @@ test.describe('team invitation management', () => {
         await form.getByTestId('team-name').fill(uniqueName('Code Duplicate'));
         await form.getByTestId('team-code').fill(code.toUpperCase());
         await form.getByTestId('modal-primary-action').click();
+        await expect(form.getByTestId('scope-creation-review')).toBeVisible();
+        await form.getByTestId('modal-primary-action').click();
         await expect(form.locator('.invalid-feedback')).toBeVisible();
         await form.getByTestId('team-code').fill('123');
+        await form.getByTestId('modal-primary-action').click();
+        await expect(form.getByTestId('scope-creation-review')).toBeVisible();
         await form.getByTestId('modal-primary-action').click();
         await expect(form.locator('.invalid-feedback')).toContainText(/chữ số|numeric/i);
     });
@@ -41,6 +47,8 @@ test.describe('team invitation management', () => {
         await page.getByTestId('team-create-action').click();
         const form = page.getByTestId('team-form-modal');
         await form.getByTestId('team-name').fill(name);
+        await form.getByTestId('modal-primary-action').click();
+        await expect(form.getByTestId('scope-creation-review')).toBeVisible();
         await form.getByTestId('modal-primary-action').click();
         await page.waitForURL(/\/teams\/[a-z][a-z0-9_-]*$/);
         await page.goto('/teams');
@@ -135,6 +143,8 @@ async function createTeam(page, teamName) {
     await form.getByTestId('team-name').fill(teamName);
     await form.getByTestId('team-code').fill(`TEAM-${uniqueSuffix()}`);
 
+    await form.getByTestId('modal-primary-action').click();
+    await expect(form.getByTestId('scope-creation-review')).toBeVisible();
     const response = waitForAction(page, '/teams', 'POST');
     await form.getByTestId('modal-primary-action').click();
     await response;

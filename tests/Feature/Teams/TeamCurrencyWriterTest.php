@@ -28,8 +28,9 @@ class TeamCurrencyWriterTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Mixed contribution']);
+        $team->update(['currency_code' => null]); // Legacy mixed-currency data.
         foreach (['VND', 'USD'] as $currency) {
-            $account = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency, 'is_active' => true]);
             if ($currency === 'VND') {
                 $vnd = $account;
@@ -61,8 +62,9 @@ class TeamCurrencyWriterTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Mixed split']);
+        $team->update(['currency_code' => null]); // Legacy mixed-currency data.
         foreach (['VND', 'USD'] as $currency) {
-            $account = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency]);
             if ($currency === 'VND') {
                 $vnd = $account;
@@ -71,7 +73,7 @@ class TeamCurrencyWriterTest extends TestCase
         $category = Category::create(['finance_scope_id' => $team->id, 'name' => 'Expense', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $team->id, 'category_id' => $category->id,
             'name' => 'Expense', 'depth' => 1, 'path' => '/expense/']);
-        $expense = Transaction::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+        $expense = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'account_id' => $vnd->id, 'sub_category_id' => $leaf->id, 'type' => 'expense', 'status' => 'settled',
             'name' => 'Source', 'amount' => '100', 'transaction_date' => '2026-11-20']);
         try {

@@ -32,7 +32,8 @@ class AdminConsoleWorkspaceTest extends TestCase
                 ->where('summary.user_total', 3)
                 ->where('summary.active_user_total', 2)
                 ->where('summary.role_total', 3)
-                ->where('summary.setting_total', 2)
+                ->where('summary.setting_total', 3)
+                ->has('currencyCatalog', 2)
                 ->where('shortcuts.settings', '/admin/settings')
                 ->where('shortcuts.users', '/admin/users')
                 ->where('shortcuts.roles', '/settings/roles'));

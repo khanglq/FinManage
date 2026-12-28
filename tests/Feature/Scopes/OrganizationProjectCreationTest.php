@@ -58,14 +58,14 @@ class OrganizationProjectCreationTest extends TestCase
     {
         $owner = User::factory()->create();
         $code = 'ORG'.Str::upper(Str::random(12));
-        $this->actingAs($owner)->post('/organizations', ['name' => 'Owner organization', 'code' => $code])->assertStatus(302);
+        $this->actingAs($owner)->post('/organizations', ['name' => 'Owner organization', 'code' => $code, 'description' => 'Owner organization profile'])->assertStatus(302);
         $org = FinanceScope::where('type', 'organization')->where('code', $code)->firstOrFail();
         $this->assertSame($owner->id, $org->owner_user_id);
         $this->assertSame(1, DB::table('finance_scope_members')->where('finance_scope_id', $org->id)->where('user_id', $owner->id)->where('status', 'active')->count());
         $this->assertSame(1, DB::table('model_has_roles')->where('finance_scope_id', $org->id)->where('model_id', $owner->id)->count());
         $this->assertTrue(app(PermissionProvider::class)->canInScope($owner, $org, 'transactions.view'));
         $this->assertTrue(app(PermissionProvider::class)->canInScope($owner, $org, 'transactions.create'));
-        $this->post('/organizations', ['name' => 'Duplicate organization', 'code' => strtolower($code)])->assertSessionHasErrors('code');
+        $this->post('/organizations', ['name' => 'Duplicate organization', 'code' => strtolower($code), 'description' => 'Duplicate profile'])->assertSessionHasErrors('code');
         $this->assertSame(1, FinanceScope::where('type', 'organization')->where('code', $code)->count());
         $this->get('/organizations/'.$org->code)->assertOk();
         $projectCode = 'P'.Str::upper(Str::random(12));
@@ -90,7 +90,7 @@ class OrganizationProjectCreationTest extends TestCase
     public function test_workspace_urls_use_codes_and_enforce_access(): void
     {
         $owner = User::factory()->create();
-        $this->actingAs($owner)->post('/organizations', ['name' => 'Code organization', 'code' => 'ACME-ORG'])
+        $this->actingAs($owner)->post('/organizations', ['name' => 'Code organization', 'code' => 'ACME-ORG', 'description' => 'Organization profile'])
             ->assertRedirect('/organizations/ACME-ORG');
         $org = FinanceScope::where('type', 'organization')->where('code', 'ACME-ORG')->firstOrFail();
         $this->get('/organizations/ACME-ORG')->assertOk();
@@ -106,10 +106,10 @@ class OrganizationProjectCreationTest extends TestCase
     public function test_workspace_codes_reject_numeric_reserved_and_case_insensitive_duplicates(): void
     {
         $owner = User::factory()->create();
-        $this->actingAs($owner)->post('/organizations', ['name' => 'Code organization', 'code' => 'ACME-ORG'])->assertRedirect();
+        $this->actingAs($owner)->post('/organizations', ['name' => 'Code organization', 'code' => 'ACME-ORG', 'description' => 'Organization profile'])->assertRedirect();
         $org = FinanceScope::where('type', 'organization')->where('code', 'ACME-ORG')->firstOrFail();
         foreach (['', '123', 'create', 'acme-org'] as $code) {
-            $this->post('/organizations', ['name' => 'Invalid', 'code' => $code])->assertSessionHasErrors('code');
+            $this->post('/organizations', ['name' => 'Invalid', 'code' => $code, 'description' => 'Organization profile'])->assertSessionHasErrors('code');
         }
         $payload = ['name' => 'Code project', 'code' => 'BUILD-01', 'status' => 'active', 'organization_id' => $org->id];
         $this->post('/projects', $payload)->assertSessionHasNoErrors();
@@ -121,8 +121,8 @@ class OrganizationProjectCreationTest extends TestCase
     public function test_project_code_is_reserved_across_organizations_even_when_archived(): void
     {
         $owner = User::factory()->create();
-        $this->actingAs($owner)->post('/organizations', ['name' => 'First organization', 'code' => 'ORG-FIRST'])->assertSessionHasNoErrors();
-        $this->post('/organizations', ['name' => 'Second organization', 'code' => 'ORG-SECOND'])->assertSessionHasNoErrors();
+        $this->actingAs($owner)->post('/organizations', ['name' => 'First organization', 'code' => 'ORG-FIRST', 'description' => 'First profile'])->assertSessionHasNoErrors();
+        $this->post('/organizations', ['name' => 'Second organization', 'code' => 'ORG-SECOND', 'description' => 'Second profile'])->assertSessionHasNoErrors();
         $first = FinanceScope::where('type', 'organization')->where('code', 'ORG-FIRST')->firstOrFail();
         $second = FinanceScope::where('type', 'organization')->where('code', 'ORG-SECOND')->firstOrFail();
         $payload = ['name' => 'Original project', 'code' => 'SHARED-CODE', 'status' => 'archived', 'organization_id' => $first->id];
@@ -137,11 +137,11 @@ class OrganizationProjectCreationTest extends TestCase
     public function test_archived_organization_code_remains_reserved_and_wrong_type_urls_are_rejected(): void
     {
         $owner = User::factory()->create();
-        $this->actingAs($owner)->post('/organizations', ['name' => 'Archive candidate', 'code' => 'ARCHIVED-ORG'])
+        $this->actingAs($owner)->post('/organizations', ['name' => 'Archive candidate', 'code' => 'ARCHIVED-ORG', 'description' => 'Archive candidate profile'])
             ->assertSessionHasNoErrors();
         $organization = FinanceScope::where('type', 'organization')->where('code', 'ARCHIVED-ORG')->firstOrFail();
         $organization->update(['status' => 'archived']);
-        $this->post('/organizations', ['name' => 'Duplicate', 'code' => 'archived-org'])->assertSessionHasErrors('code');
+        $this->post('/organizations', ['name' => 'Duplicate', 'code' => 'archived-org', 'description' => 'Duplicate profile'])->assertSessionHasErrors('code');
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Team for type guard', 'code' => 'TEAM-TYPE-GUARD']);
         $this->get('/organizations/'.$team->code)->assertNotFound();
         $this->get('/teams/'.$organization->code)->assertNotFound();

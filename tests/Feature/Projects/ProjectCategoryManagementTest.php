@@ -16,6 +16,18 @@ class ProjectCategoryManagementTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_categories_wait_when_parent_scope_is_changing(): void
+    {
+        [$project, $user] = $this->projectMember(['categories.create']);
+        $parentId = (int) $project->financeScope->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-category-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $this->actingAs($user)->postJson("/projects/{$project->code}/categories", $this->categoryPayload(['name' => 'Must wait']))
+            ->assertStatus(409);
+        $this->assertDatabaseMissing('categories', ['finance_scope_id' => $project->finance_scope_id, 'name' => 'Must wait']);
+    }
+
     public function test_project_member_can_manage_category_tree_inside_active_project(): void
     {
         [$project, $user] = $this->projectMember(['categories.view', 'categories.create', 'categories.update', 'categories.delete']);

@@ -35,15 +35,16 @@ class CalendarController extends Controller
         return Transaction::query()
             ->withinCategoryScope($request->user(), FinanceContext::organization($scope))
             ->with(['account', 'subCategory.category'])
-            ->when($request->filled('start'), fn ($query) => $query->whereDate('transaction_date', '>=', (string) $request->string('start')))
-            ->when($request->filled('end'), fn ($query) => $query->whereDate('transaction_date', '<=', (string) $request->string('end')))
+            ->when($request->filled('start'), fn ($query) => $query->whereEffectiveDate('>=', (string) $request->string('start')))
+            ->when($request->filled('end'), fn ($query) => $query->whereEffectiveDate('<=', (string) $request->string('end')))
             ->orderBy('transaction_date')
             ->get()
             ->map(fn (Transaction $transaction): array => [
                 'id' => $transaction->id,
                 'title' => $transaction->name,
-                'start' => $transaction->transaction_date->toDateString(),
+                'start' => $transaction->effectiveDate()?->toDateString(),
                 'amount' => $transaction->amount,
+                'currency' => app(\App\Services\Finance\TransactionCurrencyReader::class)->historical($transaction),
                 'type' => $transaction->type,
                 'status' => $transaction->status,
                 'account' => $transaction->account?->name,

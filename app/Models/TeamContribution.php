@@ -3,11 +3,24 @@
 namespace App\Models;
 
 use App\Enums\TeamContributionEntryMode;
+use App\Models\Concerns\HasScopedDateAnchors;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class TeamContribution extends Model
 {
+    use HasScopedDateAnchors;
+
+    protected function scopedDateFields(): array { return ['contributed_at']; }
+    protected function scopedDateEntityType(): string { return 'team_contribution'; }
+
+    public function contributedAtAnchor(): HasOne
+    {
+        return $this->hasOne(ScopeTimeAnchor::class, 'entity_id')
+            ->where('entity_type', 'team_contribution')->where('field_key', 'contributed_at');
+    }
+
     protected $fillable = [
         'finance_operation_id',
         'finance_scope_id',

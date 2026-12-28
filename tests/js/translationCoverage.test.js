@@ -49,6 +49,23 @@ test('dynamic transaction, split and membership statuses have translations in bo
     }
 });
 
+test('transaction and calendar fallbacks use the agreed Vietnamese planned terminology', () => {
+    const affected = filesUnder('resources/js').flatMap((file) => {
+        const content = readFileSync(file, 'utf8');
+        return content.split(/\r?\n/).filter((line) => /sắp tới/i.test(line) && /upcoming|khoản/i.test(line)).map((line) => `${file}: ${line.trim()}`);
+    });
+    assert.deepEqual(affected, []);
+});
+
+test('every roll-up resolution shown to users has both translations', () => {
+    for (const locale of ['vi', 'en']) {
+        const source = readFileSync(`resources/lang/${locale}/lang.php`, 'utf8');
+        for (const resolution of ['direct', 'mapping', 'override', 'unmapped']) {
+            assert.match(source, new RegExp(`'rollup_resolution_${resolution}'\\s*=>`), `${locale}: ${resolution}`);
+        }
+    }
+});
+
 test('admin inventory scope types and audit activities have translations in both languages', () => {
     const types = ['personal', 'team', 'project', 'organization'];
     const actions = ['organization_archived', 'organization_restored', 'organization_renamed', 'role_created', 'role_updated', 'role_deleted',

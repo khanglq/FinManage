@@ -12,6 +12,7 @@ use App\Models\Role;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -19,16 +20,23 @@ final class ProjectMemberAccessGuard
 {
     public function lock(User $actor, Project $project): array
     {
-        $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-        $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
-        $this->assertActiveScope($scope);
-        app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $scope->id, 'member');
-        $active = User::query()->whereKey($actor->id)->where('status', 'active')->exists();
-        $membership = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)->where('user_id', $actor->id)
-            ->where('status', 'active')->lockForUpdate()->exists();
-        abort_unless($active && $membership && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'projects.members.manage'), 403);
+        $scopeId = (int) $project->finance_scope_id;
+        $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+        abort_unless($parentId > 0, 404);
+        return app(ScopeWriteFence::class)->run([$parentId, $scopeId], function () use ($actor, $project, $scopeId, $parentId): array {
+            $project = Project::query()->lockForUpdate()->findOrFail($project->id);
+            abort_unless((int) $project->finance_scope_id === $scopeId, 409);
+            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scopeId);
+            abort_unless((int) $scope->parent_scope_id === $parentId, 409);
+            $this->assertActiveScope($scope);
+            app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $scope->id, 'member');
+            $active = User::query()->whereKey($actor->id)->where('status', 'active')->exists();
+            $membership = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)->where('user_id', $actor->id)
+                ->where('status', 'active')->lockForUpdate()->exists();
+            abort_unless($active && $membership && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'projects.members.manage'), 403);
 
-        return [$project, $scope];
+            return [$project, $scope];
+        });
     }
 
     public function assertActiveScope(FinanceScope $scope): void

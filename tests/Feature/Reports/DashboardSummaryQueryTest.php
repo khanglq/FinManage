@@ -23,7 +23,7 @@ class DashboardSummaryQueryTest extends TestCase
     public function test_dashboard_totals_separate_settled_and_upcoming(): void
     {
         $user = User::factory()->create();
-        $account = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'opening_balance' => '0.000', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'opening_balance' => '0.000', 'currency' => 'VND']);
         $incomeCategory = Category::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'name' => 'Salary', 'type' => 'income']);
         $expenseCategory = Category::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'name' => 'Food', 'type' => 'expense']);
         $incomeSub = SubCategory::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'category_id' => $incomeCategory->id, 'name' => 'Monthly Salary']);
@@ -45,7 +45,7 @@ class DashboardSummaryQueryTest extends TestCase
             ['type' => 'upcoming_income', 'amount' => '500.000', 'sub' => $incomeSub->id],
             ['type' => 'upcoming_expense', 'amount' => '100.000', 'sub' => $expenseSub->id],
         ] as $index => $row) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
                 'created_by_user_id' => $user->id,
                 'account_id' => $account->id,
                 'sub_category_id' => $row['sub'],
@@ -86,7 +86,7 @@ class DashboardSummaryQueryTest extends TestCase
             'finance_scope_id' => $project->finance_scope_id,
         ]);
         $membership = \App\Models\FinanceScopeMember::create(['finance_scope_id' => $project->finance_scope_id, 'user_id' => $user->id, 'status' => 'active']);
-        $account = Account::create(['finance_scope_id' => $project->finance_scope_id,
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $project->finance_scope_id,
             'created_by_user_id' => $user->id,
             'project_id' => $project->id,
             'name' => 'Project Wallet',
@@ -101,7 +101,7 @@ class DashboardSummaryQueryTest extends TestCase
         ]);
 
         foreach ([['income', '1000.000'], ['expense', '350.000']] as [$type, $amount]) {
-            Transaction::create(['finance_scope_id' => $project->finance_scope_id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $project->finance_scope_id,
                 'created_by_user_id' => $user->id,
                 'project_id' => $project->id,
                 'account_id' => $account->id,
@@ -115,7 +115,7 @@ class DashboardSummaryQueryTest extends TestCase
             ]);
         }
 
-        $outdated = Transaction::create(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id,
+        $outdated = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id,
             'project_id' => $project->id, 'account_id' => $account->id, 'sub_category_id' => $subCategory->id,
             'project_sub_category_id' => $subCategory->id, 'type' => 'expense', 'status' => 'settled',
             'name' => 'Outdated dimension must stay hidden', 'amount' => '10', 'transaction_date' => '2026-07-11']);
@@ -142,9 +142,10 @@ class DashboardSummaryQueryTest extends TestCase
         $this->assertSame('Project expense', $dashboard['project_overview']['recent_transactions'][0]['name']);
         $this->assertSame('PROJECT-A', $dashboard['project_overview']['recent_transactions'][0]['project_code']);
 
-        $usd = Account::create(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id,
+        $project->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id,
             'name' => 'Dollar wallet', 'opening_balance' => '0', 'currency' => 'USD']);
-        Transaction::create(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id, 'account_id' => $usd->id,
+        \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $project->finance_scope_id, 'created_by_user_id' => $user->id, 'project_id' => $project->id, 'account_id' => $usd->id,
             'sub_category_id' => $subCategory->id, 'project_sub_category_id' => $subCategory->id,
             'type' => 'expense', 'status' => 'settled', 'name' => 'USD expense', 'amount' => '5.25', 'transaction_date' => '2026-07-10']);
         $mixed = app(DashboardSummaryQuery::class)->handle($user, CarbonImmutable::parse('2026-07-10'), \App\Finance\FinanceContext::organization(app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id()))['project_overview'];

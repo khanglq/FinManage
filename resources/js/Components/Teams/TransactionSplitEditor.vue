@@ -14,7 +14,8 @@ const props = defineProps({
 const { t } = useI18nText();
 const selectedMembers = computed(() => props.members.filter((member) => props.form.participant_ids.includes(member.id)));
 const equalAmounts = computed(() => equalSplitPreview(props.amount, props.currency, props.form.participant_ids, props.creatorId));
-const splitError = computed(() => props.form.errors.participant_ids || props.form.errors.split_amounts || props.form.errors.amounts
+const splitError = computed(() => props.form.errors.splits || props.form.errors.mode || props.form.errors.split_mode
+    || props.form.errors.participant_ids || props.form.errors.split_amounts || props.form.errors.amounts
     || props.form.errors['transaction.amount']
     || Object.entries(props.form.errors).find(([key]) => key.startsWith('split_amounts.') || key.startsWith('amounts.'))?.[1]);
 
@@ -76,9 +77,9 @@ function toggleAll() {
             <div v-if="form.split_mode === 'equal' && selectedMembers.length && currency && amount && !equalAmounts" class="invalid-feedback d-block">
                 {{ t('money_split_preview_unavailable', 'Kiểm tra số tiền và đơn vị tiền trước khi chia đều.') }}
             </div>
-            <div v-if="splitError" class="invalid-feedback d-block">
-                {{ splitError }}
-            </div>
         </template>
+        <div v-if="splitError" class="invalid-feedback d-block" role="alert" data-testid="team-split-error">
+            {{ splitError }}
+        </div>
     </div>
 </template>

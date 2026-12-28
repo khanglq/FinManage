@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../composables/scopeDate.js';
 import AppFileInput from "../../Components/Form/AppFileInput.vue";
 import { computed, reactive, ref } from 'vue';
 import { router, useForm, usePage } from '@inertiajs/vue3';
@@ -16,6 +18,7 @@ import ConfirmDialog from '../../Components/Ui/ConfirmDialog.vue';
 import ScheduledPaymentDialog from '../../Components/Form/ScheduledPaymentDialog.vue';
 import { useI18nText } from '../../i18n';
 
+const scopePage = useScopePage();
 const props = defineProps({
     organization: { type: Object, required: true },
     items: { type: Object, required: true },
@@ -63,7 +66,7 @@ function resetFilters() {
     Object.assign(filterForm, { search: '', date_from: '', date_to: '', type: '', account_id: '', sub_category_id: '' });
     router.get(transactionUrl, {}, { preserveState: true, replace: true });
 }
-const accountSetup = useForm({ name: '', currency: 'VND', opening_balance: '0' });
+const accountSetup = useForm({ name: '', currency: page.props.activeScope?.currency || '', opening_balance: '0' });
 const categorySetup = useForm({ category_name: '', leaf_name: '', type: 'expense' });
 const setupUrl = `/organizations/${encodeURIComponent(props.organization.code)}/finance-setup`;
 function submitAccount() {
@@ -73,17 +76,68 @@ function submitCategory() {
     categorySetup.post(`${setupUrl}/categories`, { preserveScroll: true, onSuccess: () => categorySetup.reset() });
 }
 const form = useForm({
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion ?? 0,
     type: 'expense',
     account_id: '',
     sub_category_id: '',
     name: '',
     amount: '',
-    transaction_date: new Date().toISOString().slice(0, 10),
+    transaction_date: scopeBusinessToday(scopePage.props.activeScope),
     due_date: '',
+    date_resolutions: {},
     reference: '',
     description: '',
     receipt: null,
 });
+const dateChoices = ref({ transaction_date: { time: '00:00', candidates: [], message: '', loading: false },
+    due_date: { time: '00:00', candidates: [], message: '', loading: false } });
+
+function resetDateChoice(field) {
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    dateChoices.value[field] = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(form.scope_settings_version) });
+        const response = await fetch(`/organizations/${encodeURIComponent(props.organization.code)}/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (dateChoices.value[field] !== state || form[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        else if (!result.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (result.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!result.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch {
+        state.message = t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(field, offset) {
+    form.date_resolutions = { ...form.date_resolutions,
+        [field]: { time: `${dateChoices.value[field].time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const categories = computed(() => props.sub_categories.filter(category =>
     category.assignable && category.category?.type === (form.type.includes('income') ? 'income' : 'expense'),
 ));
@@ -98,6 +152,9 @@ const filteredCategories = computed(() => categories.value.filter(category =>
 function openCreate() {
     editing.value = null;
     form.reset();
+    resetDateChoice('transaction_date');
+    resetDateChoice('due_date');
+    form.scope_settings_version = scopePage.props.activeScope?.settingsVersion ?? 0;
     form.type = filterForm.type || 'expense';
     accountSearch.value = '';
     categorySearch.value = '';
@@ -108,6 +165,9 @@ function openCreate() {
 function openEdit(item) {
     editing.value = item;
     form.reset();
+    resetDateChoice('transaction_date');
+    resetDateChoice('due_date');
+    form.scope_settings_version = scopePage.props.activeScope?.settingsVersion ?? 0;
     accountSearch.value = '';
     categorySearch.value = '';
     form.clearErrors();
@@ -120,7 +180,12 @@ function openEdit(item) {
 function submit() {
     const account = props.accounts.find(item => String(item.id) === String(form.account_id));
     const url = editing.value ? `${transactionUrl}/${editing.value.id}` : transactionUrl;
-    form.transform(data => ({ ...data, expected_account_currency: account?.currency, ...(editing.value ? { _method: 'put' } : {}) }))
+    form.transform(data => {
+        const planned = data.type.startsWith('upcoming_');
+        return { ...data, transaction_date: planned ? null : data.transaction_date,
+            date_resolutions: Object.fromEntries(Object.entries(data.date_resolutions).filter(([key]) => key === (planned ? 'due_date' : 'transaction_date'))),
+            expected_account_currency: account?.currency, ...(editing.value ? { _method: 'put' } : {}) };
+    })
         .post(url, {
             forceFormData: true,
             preserveScroll: true,
@@ -170,10 +235,8 @@ function editable(item) {
                     <FormField id="organization-setup-account-name" :label="t('account_name', 'Tên tài khoản')" :error="accountSetup.errors.name" required>
                         <input id="organization-setup-account-name" v-model="accountSetup.name" class="form-control" required>
                     </FormField>
-                    <FormField id="organization-setup-currency" :label="t('currency', 'Đơn vị tiền')" :error="accountSetup.errors.currency" required>
-                        <select id="organization-setup-currency" v-model="accountSetup.currency" class="form-select"><option>VND</option><option>USD</option></select>
-                    </FormField>
-                    <FormField id="organization-setup-opening" :label="t('opening_balance', 'Số dư đầu kỳ')" :error="accountSetup.errors.opening_balance" required>
+                    <p v-if="accountSetup.errors.currency" class="text-danger mb-0" role="alert">{{ accountSetup.errors.currency }}</p>
+                    <FormField id="organization-setup-opening" :label="`${t('opening_balance')} (${accountSetup.currency || '—'})`" :error="accountSetup.errors.opening_balance" required>
                         <input id="organization-setup-opening" v-model="accountSetup.opening_balance" class="form-control" type="number" step="0.001" required>
                     </FormField>
                     <button type="submit" class="btn btn-outline-primary" :disabled="accountSetup.processing" data-testid="organization-setup-account-submit">{{ t('save_account', 'Lưu tài khoản') }}</button>
@@ -256,12 +319,13 @@ function editable(item) {
         <FormModalShell :show="showForm" :title="editing ? t('edit_transaction', 'Sửa giao dịch') : t('add_transaction', 'Thêm giao dịch')" :guard-form="form"
             :processing="form.processing" :submit-text="t('save_transaction', 'Lưu giao dịch')"
             testid="organization-transaction-form" @close="showForm = false" @submit="submit">
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <FormField id="organization-transaction-type" :label="t('transaction_type', 'Loại giao dịch')" :error="form.errors.type" required>
                 <select id="organization-transaction-type" v-model="form.type" class="form-select" @change="form.sub_category_id = ''; categorySearch = ''">
                     <option v-if="!editing || !editing.type.startsWith('upcoming_')" value="expense">{{ t('expense', 'Chi') }}</option>
                     <option v-if="!editing || !editing.type.startsWith('upcoming_')" value="income">{{ t('income', 'Thu') }}</option>
-                    <option v-if="!editing || editing.type.startsWith('upcoming_')" value="upcoming_expense">{{ t('upcoming_expense', 'Chi sắp tới') }}</option>
-                    <option v-if="!editing || editing.type.startsWith('upcoming_')" value="upcoming_income">{{ t('upcoming_income', 'Thu sắp tới') }}</option>
+                    <option v-if="!editing || editing.type.startsWith('upcoming_')" value="upcoming_expense">{{ t('upcoming_expense', 'Chi dự kiến') }}</option>
+                    <option v-if="!editing || editing.type.startsWith('upcoming_')" value="upcoming_income">{{ t('upcoming_income', 'Thu dự kiến') }}</option>
                 </select>
             </FormField>
             <FormField id="organization-transaction-account" :label="t('account', 'Tài khoản')" :error="form.errors.account_id" required>
@@ -281,14 +345,14 @@ function editable(item) {
             <FormField id="organization-transaction-name" :label="t('transaction_name', 'Tên giao dịch')" :error="form.errors.name" required>
                 <input id="organization-transaction-name" v-model="form.name" class="form-control">
             </FormField>
-            <FormField id="organization-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required>
+            <FormField id="organization-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" :help="t('money_input_explanation')" required>
                 <input id="organization-transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001">
             </FormField>
-            <FormField id="organization-transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required>
-                <input id="organization-transaction-date" v-model="form.transaction_date" class="form-control" type="date">
+            <FormField v-if="!form.type.startsWith('upcoming_')" id="organization-transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required>
+                <input id="organization-transaction-date" v-model="form.transaction_date" class="form-control" type="date" @input="resetDateChoice('transaction_date')">
             </FormField>
-            <FormField v-if="form.type.startsWith('upcoming_')" id="organization-transaction-due" :label="t('due_date', 'Ngày đến hạn')" :error="form.errors.due_date">
-                <input id="organization-transaction-due" v-model="form.due_date" class="form-control" type="date">
+            <FormField v-else id="organization-transaction-due" :label="t('planned_transaction_date')" :error="form.errors.due_date" required>
+                <input id="organization-transaction-due" v-model="form.due_date" class="form-control" type="date" @input="resetDateChoice('due_date')">
             </FormField>
             <FormField id="organization-transaction-reference" :label="t('reference', 'Tham chiếu')" :error="form.errors.reference">
                 <input id="organization-transaction-reference" v-model="form.reference" class="form-control">

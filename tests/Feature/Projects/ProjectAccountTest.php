@@ -19,6 +19,194 @@ class ProjectAccountTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_import_template_waits_while_scope_is_changing(): void
+    {
+        $fixture = $this->projectAccountFixture(['transactions.import']);
+        $scopeId = (int) $fixture['project']->finance_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scopeId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)->update(['active_change_id' => $run]);
+        $this->actingAs($fixture['user'])->getJson('/projects/'.$fixture['project']->code.'/transactions/import-template')->assertStatus(409);
+    }
+
+    public function test_project_import_template_rejects_unknown_timezone(): void
+    {
+        $fixture = $this->projectAccountFixture(['transactions.import']);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['project']->finance_scope_id)
+            ->update(['business_timezone' => null]);
+        $this->actingAs($fixture['user'])->getJson('/projects/'.$fixture['project']->code.'/transactions/import-template')->assertStatus(409);
+    }
+
+    public function test_project_import_template_uses_project_business_date(): void
+    {
+        \Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::parse('2026-12-31 18:00:00', 'UTC'));
+        try {
+            $fixture = $this->projectAccountFixture(['transactions.import']);
+            \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['project']->finance_scope_id)
+                ->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+            $csv = $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code.'/transactions/import-template')
+                ->assertOk()->streamedContent();
+            $this->assertStringContainsString('2027-01-01', $csv);
+        } finally {
+            \Carbon\CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_project_mapping_status_waits_when_parent_scope_is_changing(): void
+    {
+        $fixture = $this->projectAccountFixture(['reports.categories.view']);
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)
+            ->update(['active_change_id' => $run, 'business_timezone' => 'Asia/Ho_Chi_Minh']);
+        $this->actingAs($fixture['user'])->getJson('/projects/'.$fixture['project']->code.'/mapping-status')->assertStatus(409);
+    }
+
+    public function test_project_reader_refreshes_shared_timezone_from_the_locked_scope(): void
+    {
+        $fixture = $this->projectAccountFixture(['accounts.view']);
+        $scopeId = (int) $fixture['project']->finance_scope_id;
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)
+            ->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+        $changed = false;
+        \Illuminate\Support\Facades\DB::listen(function ($query) use (&$changed, $scopeId): void {
+            if ($changed || ! str_contains(strtolower($query->sql), 'parent_scope_id')) return;
+            $inReader = collect(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))->contains(
+                fn ($frame): bool => ($frame['class'] ?? null) === \App\Http\Middleware\ReadProjectFinanceSnapshot::class
+            );
+            if (! $inReader) return;
+            $changed = true;
+            \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)
+                ->update(['business_timezone' => 'America/Los_Angeles']);
+        });
+
+        $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code.'/accounts')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page
+                ->where('activeScope.id', $scopeId)
+                ->where('activeScope.businessTimezone', 'America/Los_Angeles')
+                ->where('availableScopes.active.businessTimezone', 'America/Los_Angeles'));
+        $this->assertTrue($changed);
+    }
+
+    public function test_project_finance_readers_remain_available_when_the_scope_is_stable(): void
+    {
+        $fixture = $this->projectAccountFixture([
+            'dashboard.view', 'accounts.view', 'budgets.view', 'goals.view', 'transactions.view', 'reports.categories.view',
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['project']->financeScope->parent_scope_id)
+            ->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+        $base = '/projects/'.$fixture['project']->code;
+        $this->actingAs($fixture['user']);
+        foreach (['', '/accounts', '/budgets', '/goals', '/transactions', '/reports', '/mapping-status'] as $path) {
+            $this->get($base.$path)->assertOk();
+        }
+    }
+
+    public function test_project_finance_readers_wait_while_the_project_scope_is_changing(): void
+    {
+        $fixture = $this->projectAccountFixture([
+            'dashboard.view', 'accounts.view', 'budgets.view', 'goals.view', 'transactions.view', 'reports.categories.view',
+        ]);
+        $scopeId = (int) $fixture['project']->finance_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scopeId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)->update(['active_change_id' => $run]);
+        $base = '/projects/'.$fixture['project']->code;
+
+        $this->actingAs($fixture['user']);
+        foreach (['', '/accounts', '/budgets', '/goals', '/transactions', '/reports', '/mapping-status'] as $path) {
+            $this->getJson($base.$path)->assertStatus(409);
+        }
+    }
+
+    public function test_project_account_write_rechecks_revoked_permission_before_disclosing_parent_change(): void
+    {
+        $fixture = $this->projectAccountFixture(['accounts.create']);
+        $db = \Illuminate\Support\Facades\DB::connection();
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = $db->table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $db->table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $roleId = (int) $db->table('model_has_roles')->where('finance_scope_id', $fixture['project']->finance_scope_id)
+            ->where('model_id', $fixture['user']->id)->value('role_id');
+        $permissionId = (int) $db->table('permissions')->where('name', 'accounts.create')->value('id');
+        $revoked = false;
+        $db->listen(function ($query) use (&$revoked, $db, $roleId, $permissionId): void {
+            if ($revoked || ! str_contains(strtolower($query->sql), 'parent_scope_id')) return;
+            $inFenceMiddleware = collect(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))->contains(
+                fn ($frame): bool => ($frame['class'] ?? null) === \App\Http\Middleware\EnsureProjectFinanceWritable::class
+            );
+            if (! $inFenceMiddleware) return;
+            $revoked = true;
+            $db->table('role_has_permissions')->where('role_id', $roleId)->where('permission_id', $permissionId)->delete();
+        });
+
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$fixture['project']->code.'/accounts', $this->payload())
+            ->assertForbidden();
+        $this->assertTrue($revoked, 'The permission must be revoked after the route permission check.');
+    }
+
+    public function test_project_account_write_does_not_disclose_parent_change_without_permission(): void
+    {
+        $fixture = $this->projectAccountFixture([]);
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$fixture['project']->code.'/accounts', $this->payload())
+            ->assertForbidden();
+    }
+
+    public function test_project_account_write_waits_for_a_parent_scope_change(): void
+    {
+        $fixture = $this->projectAccountFixture(['accounts.create']);
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$fixture['project']->code.'/accounts',
+            [...$this->payload(), 'name' => 'Parent conversion must block'])->assertStatus(409);
+        $this->assertDatabaseMissing('accounts', ['name' => 'Parent conversion must block']);
+    }
+
+    public function test_project_account_write_locks_scope_before_project_on_mysql(): void
+    {
+        if (\Illuminate\Support\Facades\DB::getDriverName() !== 'mysql') $this->markTestSkipped('Requires MySQL row locks.');
+        $fixture = $this->projectAccountFixture(['accounts.create']);
+        $locks = [];
+        \Illuminate\Support\Facades\DB::listen(function ($query) use (&$locks): void {
+            $sql = strtolower($query->sql);
+            if (str_contains($sql, 'for update') && (str_contains($sql, '`finance_scopes`') || str_contains($sql, '`projects`'))) {
+                $locks[] = $sql;
+            }
+        });
+        $this->actingAs($fixture['user'])->post('/projects/'.$fixture['project']->code.'/accounts',
+            [...$this->payload(), 'name' => 'Lock order account'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertNotEmpty($locks);
+        $this->assertStringContainsString('`finance_scopes`', $locks[0]);
+    }
+
     public function test_paused_project_accounts_remain_readable_but_cannot_be_created_updated_or_deleted(): void
     {
         $fixture = $this->projectAccountFixture(['accounts.view', 'accounts.create', 'accounts.update', 'accounts.delete']);

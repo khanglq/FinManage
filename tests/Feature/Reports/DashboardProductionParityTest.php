@@ -16,6 +16,19 @@ class DashboardProductionParityTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_dashboard_defaults_to_the_organization_local_month(): void
+    {
+        \Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::parse('2026-12-31 17:30:00', 'UTC'));
+        try {
+            $scope = app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->getOrCreate();
+            $scope->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+            $result = app(DashboardSummaryQuery::class)->handle(User::factory()->create(), context: \App\Finance\FinanceContext::organization($scope));
+            $this->assertSame(['start' => '2027-01-01', 'end' => '2027-01-31'], $result['period']);
+        } finally {
+            \Carbon\CarbonImmutable::setTestNow();
+        }
+    }
+
     public function test_dashboard_summary_contains_production_parity_widgets(): void
     {
         $user = User::factory()->create();

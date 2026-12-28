@@ -25,6 +25,10 @@ final class TeamRoleController extends Controller
         $actorRoles = $provider->roleIdsForUserInScope($actor, $team);
         $groups = collect($catalog->groups())->map(function (array $group) use ($grantable): array {
             $group['permissions'] = array_values(array_filter($group['permissions'], fn (array $item): bool => in_array($item['key'], $grantable, true)));
+            if ($group['key'] === 'reports') {
+                $group['permissions'] = array_values(array_filter($group['permissions'],
+                    fn (array $item): bool => in_array($item['key'], ['reports.view', 'reports.export'], true)));
+            }
             return $group;
         })->filter(fn (array $group): bool => $group['permissions'] !== [])->values();
         $roles = Role::query()->where('finance_scope_id', $team->id)->with('permissions')->orderBy('name')->get()

@@ -12,7 +12,6 @@ use App\Models\Role;
 use App\Models\RoleCategoryPermission;
 use App\Models\SubCategory;
 use App\Services\Categories\CategoryTreeService;
-use App\Services\Finance\MoneyAmountPrecision;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -25,12 +24,11 @@ class OrganizationFinanceSetupController extends Controller
         $this->authorizeOwner($request, $organization);
         $data = $request->validate([
             'name' => ['required', 'string', 'max:255'],
-            'currency' => ['required', Rule::in(['VND', 'USD'])],
+            'currency' => ['nullable', 'string', 'size:3'],
             'opening_balance' => ['required', 'numeric', 'decimal:0,3'],
             'finance_scope_id' => ['prohibited'],
             'project_id' => ['prohibited'],
         ]);
-        app(MoneyAmountPrecision::class)->assertAllowed($data['opening_balance'], $data['currency'], 'opening_balance');
         DB::transaction(function () use ($request, $organization, $data): void {
             $organization = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
             $this->authorizeOwner($request, $organization);

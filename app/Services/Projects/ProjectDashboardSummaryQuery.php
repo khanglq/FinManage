@@ -33,7 +33,7 @@ class ProjectDashboardSummaryQuery
             ->forProject($project)
             ->with(['account', 'subCategory.category'])
             ->tap(fn (Builder $query): Builder => $this->applyStrictTransactionScope($query, $allowedSubCategoryIds))
-            ->orderByDesc('transaction_date')
+            ->orderByEffectiveDate('desc')
             ->orderBy('id')
             ->get();
         $settled = $transactions->where('status', 'settled')->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value]);
@@ -97,7 +97,7 @@ class ProjectDashboardSummaryQuery
             'summary_by_currency' => $summaries,
             'unknown_currency_count' => $unknownCount,
             'project_category_breakdown' => $this->breakdown($knownTransactions),
-            'recent_transactions' => $transactions
+            'recent_transactions' => ($user->can('transactions.view') ? $transactions : collect())
                 ->take(8)
                 ->map(fn (Transaction $transaction): array => [
                     'id' => $transaction->id,
@@ -107,6 +107,7 @@ class ProjectDashboardSummaryQuery
                     'amount' => $transaction->amount,
                     'currency' => $this->currency($transaction),
                     'transaction_date' => $transaction->transaction_date?->toDateString(),
+                    'display_date' => $transaction->effectiveDate()?->toDateString(),
                     'account' => $transaction->account?->name,
                     'project_category' => $this->categoryLabel($transaction),
                 ])

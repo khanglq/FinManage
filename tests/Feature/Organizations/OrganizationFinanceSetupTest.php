@@ -50,6 +50,19 @@ class OrganizationFinanceSetupTest extends TestCase
             'finance_scope_id' => $organization->id, 'account_id' => $account->id,
             'sub_category_id' => $leaf->id, 'name' => 'Supplies expense',
         ]);
+        $this->postJson($base.'/transactions', [
+            'account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'upcoming_expense',
+            'name' => 'Planned supplies', 'amount' => '100', 'due_date' => '2026-12-03', 'scope_settings_version' => 0,
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $planned = \App\Models\Transaction::where('finance_scope_id', $organization->id)->where('name', 'Planned supplies')->firstOrFail();
+        $this->assertNull($planned->transaction_date);
+        $this->getJson($base.'/calendar/events?start=2026-12-03&end=2026-12-03')->assertOk()
+            ->assertJsonFragment(['id' => $planned->id, 'start' => '2026-12-03']);
+        $this->postJson($base.'/transactions/'.$planned->id.'/pay', [
+            'account_id' => $account->id, 'payment_date' => '2026-12-04', 'scope_settings_version' => 0,
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame('2026-12-04', $planned->fresh()->transaction_date->toDateString());
+        $this->assertSame('2026-12-03', $planned->fresh()->due_date->toDateString());
 
         $stranger = User::factory()->create(['status' => 'active']);
         $this->actingAs($stranger)->postJson($base.'/finance-setup/accounts', [

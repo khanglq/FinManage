@@ -31,7 +31,7 @@ class TeamCategoryAuthorizationTest extends TestCase
         $tag = (string) Str::uuid();
         $actor = User::factory()->create(['status' => 'active', 'email' => $tag.'@b06.test']);
         $team = FinanceScope::create(['type' => 'team', 'owner_user_id' => $actor->id, 'created_by_user_id' => $actor->id,
-            'name' => 'B06 '.$tag, 'code' => 'b06-'.$tag, 'status' => 'active']);
+            'name' => 'B06 '.$tag, 'code' => 'b06-'.$tag, 'status' => 'active', 'business_timezone' => 'Asia/Ho_Chi_Minh']);
         FinanceScopeMember::create(['finance_scope_id' => $team->id, 'user_id' => $actor->id, 'status' => 'active']);
         $role = Role::create(['finance_scope_id' => $team->id, 'name' => 'b06-'.$tag, 'slug' => 'b06-'.$tag, 'guard_name' => 'web', 'is_system' => false]);
         $role->givePermissionTo(['teams.view', 'teams.members.manage', 'teams.contributions.view', 'accounts.view', 'accounts.update', 'transactions.view', 'transactions.create', 'categories.view', 'categories.create', 'categories.update', 'reports.view']);

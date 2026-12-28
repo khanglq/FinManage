@@ -14,6 +14,46 @@ class TeamRoleManagementTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_team_role_matrix_lists_only_applicable_report_permissions(): void
+    {
+        [$owner, $team] = $this->fixture();
+        $this->actingAs($owner)->get("/teams/{$team->code}/roles")->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('permissionGroups', function ($groups): bool {
+                $reports = collect($groups)->firstWhere('key', 'reports');
+                return collect($reports['permissions'])->pluck('key')->all() === ['reports.view', 'reports.export'];
+            }));
+    }
+
+    public function test_edit_preserves_existing_inapplicable_team_report_permission(): void
+    {
+        [$owner, $team, , $role] = $this->fixture();
+        $role->givePermissionTo('reports.categories.view');
+        $permissions = $role->fresh()->permissions->pluck('name')->all();
+        $this->actingAs($owner)->patchJson("/teams/{$team->code}/roles/{$role->id}", [
+            'permissions' => $permissions, 'version' => app(TeamRolePermissionService::class)->version($team, $role),
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($role->fresh()->hasPermissionTo('reports.categories.view'));
+    }
+
+    public function test_team_role_permission_changes_wait_for_scope_change(): void
+    {
+        [$owner, $team, , $role] = $this->fixture();
+        $service = app(TeamRolePermissionService::class);
+        $version = $service->version($team, $role);
+        $before = $role->permissions->pluck('name')->sort()->values()->all();
+        $revision = (int) $team->fresh()->data_revision;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'team-role-permission-fence',
+            'run_type' => 'timezone', 'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id,
+            'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+
+        $this->actingAs($owner)->patchJson("/teams/{$team->code}/roles/{$role->id}", [
+            'permissions' => ['teams.view'], 'version' => $version,
+        ])->assertStatus(409);
+        $this->assertSame($before, $role->fresh()->permissions->pluck('name')->sort()->values()->all());
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+    }
+
     public function test_reseeding_permissions_does_not_restore_revoked_team_permissions(): void
     {
         [$owner, $team, , $role] = $this->fixture();

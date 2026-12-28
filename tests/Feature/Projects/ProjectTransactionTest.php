@@ -24,6 +24,225 @@ class ProjectTransactionTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_entirely_skipped_local_date_is_explained_and_not_saved(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'Pacific/Apia'])->save();
+        $payload = $this->payload($fixture, ['name' => 'Skipped local date', 'type' => 'upcoming_expense',
+            'sub_category_id' => $fixture['allowedProject']->id, 'due_date' => '2011-12-30', 'scope_settings_version' => 0]);
+        unset($payload['transaction_date'], $payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post('/projects/'.$project->code.'/transactions', $payload)
+            ->assertRedirect()->assertSessionHasErrors(['due_date' => __('lang.scope_date_choice_skipped_date')]);
+        $this->assertDatabaseMissing('transactions', ['name' => 'Skipped local date']);
+    }
+
+    public function test_planned_project_date_in_a_dst_gap_is_anchored_automatically(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'America/Sao_Paulo'])->save();
+        $payload = $this->payload($fixture, ['name' => 'Automatic planned DST', 'type' => 'upcoming_expense',
+            'sub_category_id' => $fixture['allowedProject']->id, 'due_date' => '2018-11-04', 'scope_settings_version' => 0]);
+        unset($payload['transaction_date'], $payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post('/projects/'.$project->code.'/transactions', $payload)
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $entry = Transaction::where('name', 'Automatic planned DST')->firstOrFail();
+        $this->assertNull($entry->transaction_date);
+        $this->assertSame('2018-11-04', $entry->due_date->toDateString());
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'transaction', 'entity_id' => $entry->id,
+            'field_key' => 'due_date', 'source_kind' => 'auto_local', 'instant_utc' => '2018-11-04 03:00:00.000000']);
+    }
+
+    public function test_project_scheduled_payment_accepts_explicit_repeated_midnight(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.pay', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'America/Havana'])->save();
+        $url = '/projects/'.$project->code.'/transactions';
+        $payload = $this->payload($fixture, ['name' => 'Project scheduled DST', 'type' => 'upcoming_expense',
+            'transaction_date' => null, 'due_date' => '2020-10-31', 'sub_category_id' => $fixture['allowedProject']->id]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post($url, $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::where('name', 'Project scheduled DST')->firstOrFail();
+        $payment = ['account_id' => $fixture['projectAccount']->id, 'payment_date' => '2020-11-01', 'scope_settings_version' => 0,
+            'date_resolutions' => ['payment_date' => ['time' => '00:00:00', 'offset_seconds' => -18000]]];
+        $this->post($url.'/'.$transaction->id.'/pay', $payment)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $project->finance_scope_id, 'entity_type' => 'transaction',
+            'entity_id' => $transaction->id, 'field_key' => 'transaction_date', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -18000, 'instant_utc' => '2020-11-01 05:00:00.000000']);
+    }
+
+    public function test_project_date_resolution_checks_scope_version_and_project_access(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'America/Havana'])->save();
+        $url = '/projects/'.$project->code.'/date-resolution';
+        $params = ['date' => '2020-11-01', 'time' => '00:00:00', 'scope_settings_version' => 0];
+        $this->actingAs($fixture['user'])->getJson($url.'?'.http_build_query($params))
+            ->assertOk()->assertJsonPath('timezone', 'America/Havana')->assertJsonCount(2, 'candidates');
+        $this->getJson($url.'?'.http_build_query([...$params, 'scope_settings_version' => 1]))
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->actingAs(User::factory()->create())->getJson($url.'?'.http_build_query($params))->assertNotFound();
+    }
+
+    public function test_project_transaction_accepts_explicit_valid_local_time_when_midnight_is_skipped(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'America/Sao_Paulo'])->save();
+        $payload = $this->payload($fixture, ['name' => 'Project DST gap',
+            'sub_category_id' => $fixture['allowedProject']->id, 'transaction_date' => '2018-11-04',
+            'scope_settings_version' => $project->financeScope->settings_version,
+            'date_resolutions' => ['transaction_date' => ['time' => '01:00:00', 'offset_seconds' => -7200]]]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$project->code.'/transactions', $payload)
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::query()->where('finance_scope_id', $project->finance_scope_id)->where('name', 'Project DST gap')->firstOrFail();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $project->finance_scope_id, 'entity_type' => 'transaction',
+            'entity_id' => $transaction->id, 'field_key' => 'transaction_date', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -7200, 'instant_utc' => '2018-11-04 03:00:00.000000']);
+    }
+
+    public function test_planned_project_expense_uses_due_date_only(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view', 'transactions.pay']);
+        $payload = $this->payload($fixture, ['name' => 'Planned project expense', 'type' => 'upcoming_expense',
+            'sub_category_id' => $fixture['allowedProject']->id, 'due_date' => '2026-11-20',
+            'scope_settings_version' => $fixture['project']->financeScope->settings_version]);
+        unset($payload['transaction_date'], $payload['global_sub_category_id']);
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$fixture['project']->code.'/transactions', $payload)
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::where('finance_scope_id', $fixture['project']->finance_scope_id)
+            ->where('name', 'Planned project expense')->firstOrFail();
+        $this->assertNull($transaction->transaction_date);
+        $this->assertSame('2026-11-20', $transaction->due_date->toDateString());
+        $this->postJson('/projects/'.$fixture['project']->code.'/transactions/'.$transaction->id.'/pay', [
+            'account_id' => $fixture['projectAccount']->id, 'payment_date' => '2026-11-21',
+            'scope_settings_version' => $fixture['project']->financeScope->settings_version,
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame('2026-11-21', $transaction->fresh()->transaction_date->toDateString());
+        $this->assertSame('2026-11-20', $transaction->fresh()->due_date->toDateString());
+    }
+
+    public function test_project_edit_resolves_due_date_and_rejects_invalid_offset_without_partial_write(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.update', 'transactions.view']);
+        $project = $fixture['project'];
+        $project->financeScope->forceFill(['business_timezone' => 'America/Sao_Paulo'])->save();
+        $url = '/projects/'.$project->code.'/transactions';
+        $base = $this->payload($fixture, ['name' => 'Project due before', 'sub_category_id' => $fixture['allowedProject']->id,
+            'transaction_date' => '2018-11-03', 'due_date' => null, 'scope_settings_version' => 0]);
+        unset($base['global_sub_category_id'], $base['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post($url, $base)->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::query()->where('name', 'Project due before')->firstOrFail();
+        $update = [...$base, 'name' => 'Project due after', 'due_date' => '2018-11-04',
+            'date_resolutions' => ['due_date' => ['time' => '01:00:00', 'offset_seconds' => -10800]]];
+        $this->putJson($url.'/'.$transaction->id, $update)->assertUnprocessable()->assertJsonValidationErrors('due_date');
+        $this->assertSame('Project due before', $transaction->fresh()->name);
+        $this->assertNull($transaction->fresh()->due_date);
+        $update['date_resolutions']['due_date']['offset_seconds'] = -7200;
+        $this->put($url.'/'.$transaction->id, $update)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $project->finance_scope_id, 'entity_type' => 'transaction',
+            'entity_id' => $transaction->id, 'field_key' => 'due_date', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -7200, 'instant_utc' => '2018-11-04 03:00:00.000000']);
+    }
+
+    public function test_project_snapshot_replaces_stale_shared_settings_version(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.view']);
+        $scopeId = $fixture['project']->finance_scope_id;
+        DB::table('finance_scopes')->where('id', $scopeId)->update(['settings_version' => 1]);
+        $injected = false;
+        DB::listen(function ($query) use (&$injected, $scopeId): void {
+            if ($injected || ! str_contains(strtolower($query->sql), 'finance_scopes')) return;
+            if (! collect(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))->contains(
+                fn ($frame) => ($frame['class'] ?? null) === \App\Http\Middleware\ReadProjectFinanceSnapshot::class)) return;
+            $active = \Inertia\Inertia::getShared('activeScope');
+            if (! is_array($active) || ($active['kind'] ?? null) !== 'project' || (int) ($active['id'] ?? 0) !== (int) $scopeId) return;
+            $active['settingsVersion'] = 0;
+            \Inertia\Inertia::share('activeScope', $active);
+            $injected = true;
+        });
+        $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code.'/transactions')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page->where('activeScope.settingsVersion', 1));
+        $this->assertTrue($injected);
+    }
+
+    public function test_project_scheduled_payment_rejects_a_stale_form_but_accepts_replay(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.pay', 'transactions.view']);
+        $project = $fixture['project'];
+        $url = '/projects/'.$project->code.'/transactions';
+        $payload = $this->payload($fixture, ['name' => 'Project payment version', 'type' => 'upcoming_expense', 'transaction_date' => null, 'due_date' => '2026-11-28',
+            'sub_category_id' => $fixture['allowedProject']->id]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post($url, $payload)->assertSessionHasNoErrors();
+        $transaction = Transaction::where('name', 'Project payment version')->firstOrFail();
+        DB::table('finance_scopes')->where('id', $project->finance_scope_id)->update(['settings_version' => 1]);
+        $payment = ['account_id' => $fixture['projectAccount']->id, 'payment_date' => '2026-11-29'];
+        $this->postJson($url.'/'.$transaction->id.'/pay', [...$payment, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('upcoming', $transaction->fresh()->status);
+        $this->post($url.'/'.$transaction->id.'/pay', [...$payment, 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->post($url.'/'.$transaction->id.'/pay', [...$payment, 'scope_settings_version' => 0])->assertSessionHasNoErrors();
+        $this->assertSame('settled', $transaction->fresh()->status);
+    }
+
+    public function test_project_transaction_forms_reject_obsolete_scope_settings(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.update', 'transactions.view']);
+        $project = $fixture['project'];
+        $url = '/projects/'.$project->code.'/transactions';
+        $payload = $this->payload($fixture, ['name' => 'Stale project form', 'sub_category_id' => $fixture['allowedProject']->id]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post($url, [...$payload, 'scope_settings_version' => 0])->assertSessionHasNoErrors();
+        $transaction = Transaction::where('name', 'Stale project form')->firstOrFail();
+        DB::table('finance_scopes')->where('id', $project->finance_scope_id)->update(['settings_version' => 1]);
+        $this->postJson($url, [...$payload, 'name' => 'Rejected stale project create', 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->putJson($url.'/'.$transaction->id, [...$payload, 'name' => 'Rejected stale project edit', 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('Stale project form', $transaction->fresh()->name);
+        $this->assertDatabaseMissing('transactions', ['name' => 'Rejected stale project create']);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('activeScope.settingsVersion', 1));
+        $this->put($url.'/'.$transaction->id, [...$payload, 'name' => 'Fresh project edit', 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->assertSame('Fresh project edit', $transaction->fresh()->name);
+    }
+
+    public function test_project_transaction_write_waits_for_parent_scope_change(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'project-transaction-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $payload = $this->payload($fixture, ['name' => 'Fenced transaction', 'sub_category_id' => $fixture['allowedProject']->id]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->postJson('/projects/'.$fixture['project']->code.'/transactions', $payload)->assertStatus(409);
+        $this->assertDatabaseMissing('transactions', ['name' => 'Fenced transaction']);
+    }
+
+    public function test_project_transaction_payment_and_void_wait_for_parent_scope_change(): void
+    {
+        $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view', 'transactions.pay', 'transactions.delete']);
+        $url = '/projects/'.$fixture['project']->code.'/transactions';
+        $payload = $this->payload($fixture, ['name' => 'Fenced planned payment', 'type' => 'upcoming_expense',
+            'sub_category_id' => $fixture['allowedProject']->id]);
+        unset($payload['global_sub_category_id'], $payload['project_sub_category_id']);
+        $this->actingAs($fixture['user'])->post($url, $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::where('name', 'Fenced planned payment')->firstOrFail();
+        $parentId = (int) $fixture['project']->financeScope->parent_scope_id;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'project-payment-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $this->postJson($url.'/'.$transaction->id.'/pay')->assertStatus(409);
+        $this->deleteJson($url.'/'.$transaction->id)->assertStatus(409);
+        $this->assertSame('upcoming', $transaction->fresh()->status);
+        $this->assertNotSoftDeleted('transactions', ['id' => $transaction->id]);
+    }
+
     public function test_project_transaction_requires_local_category_with_localized_message(): void
     {
         $fixture = $this->projectTransactionFixture(['transactions.create', 'transactions.view']);
@@ -208,6 +427,16 @@ class ProjectTransactionTest extends TestCase
         $this->get($base.'/'.$transaction->id.'/receipt')->assertNotFound();
     }
 
+    public function test_report_permission_alone_does_not_allow_transaction_receipt_or_export(): void
+    {
+        $fixture = $this->projectTransactionFixture(['reports.categories.view']);
+        $transaction = Transaction::query()->where('project_id', $fixture['project']->id)->firstOrFail();
+        $base = '/projects/'.$fixture['project']->code.'/transactions';
+        $this->actingAs($fixture['user'])->get($base)->assertForbidden();
+        $this->get($base.'/export')->assertForbidden();
+        $this->get($base.'/'.$transaction->id.'/receipt')->assertForbidden();
+    }
+
     public function test_project_accounts_and_transactions_reject_parent_organization_accounts(): void
     {
         $fixture = $this->projectTransactionFixture(['accounts.global.use', 'accounts.view', 'transactions.create', 'transactions.view']);
@@ -216,7 +445,7 @@ class ProjectTransactionTest extends TestCase
             'owner_user_id' => $fixture['user']->id, 'created_by_user_id' => $fixture['user']->id, 'status' => 'active',
         ]);
         $fixture['project']->financeScope->update(['parent_scope_id' => $organization->id]);
-        $parentAccount = Account::create([
+        $parentAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $fixture['user']->id, 'finance_scope_id' => $organization->id,
             'name' => 'Parent organization wallet', 'currency' => 'VND', 'opening_balance' => '0', 'is_active' => true,
         ]);
@@ -249,7 +478,8 @@ class ProjectTransactionTest extends TestCase
         $fixture = $this->projectTransactionFixture();
         $fixture['projectAccount']->update(['currency' => 'VND']);
         $fixture['globalAccount']->update(['currency' => 'VND']);
-        $usd = Account::create(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
+        $fixture['project']->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
             'finance_scope_id' => $fixture['project']->finance_scope_id,
             'name' => 'Dollar wallet', 'currency' => 'USD', 'opening_balance' => '0']);
         $this->transaction($fixture['project'], $usd, 'USD expense', '5.25', null, $fixture['allowedProject']);
@@ -265,7 +495,7 @@ class ProjectTransactionTest extends TestCase
     public function test_project_account_balance_preserves_decimal_precision_for_large_integer_amounts(): void
     {
         $fixture = $this->projectTransactionFixture();
-        $account = Account::create(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
             'finance_scope_id' => $fixture['project']->finance_scope_id,
             'name' => 'Fully visible large account', 'opening_balance' => '10000000000000000', 'currency' => 'VND']);
         $this->transaction($fixture['project'], $account, 'Visible expense', '400', null, $fixture['allowedProject']);
@@ -311,7 +541,7 @@ class ProjectTransactionTest extends TestCase
     public function test_project_account_balance_excludes_pending_rejected_and_voided_transactions(): void
     {
         $fixture = $this->projectTransactionFixture();
-        $account = Account::create(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
             'finance_scope_id' => $fixture['project']->finance_scope_id,
             'name' => 'Fully visible account', 'opening_balance' => '0', 'currency' => 'VND']);
         Role::query()->where('name', 'project-transaction-reader')->firstOrFail()->givePermissionTo('accounts.balance.view');
@@ -486,7 +716,7 @@ class ProjectTransactionTest extends TestCase
     {
         $fixture = $this->projectTransactionFixture(['accounts.global.use', 'transactions.create', 'transactions.update', 'transactions.view']);
         $personal = app(PersonalFinanceScopeService::class)->getOrCreateForUser($fixture['user']);
-        $foreign = Account::create(['created_by_user_id' => $fixture['user']->id, 'finance_scope_id' => $personal->id,
+        $foreign = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'finance_scope_id' => $personal->id,
             'name' => 'Personal wallet', 'opening_balance' => '0', 'is_active' => true]);
         $data = $this->payload($fixture, ['sub_category_id' => $fixture['allowedProject']->id]);
         $this->actingAs($fixture['user'])->post("/projects/{$fixture['project']->code}/transactions", [...$data, 'account_id' => $foreign->id])
@@ -677,20 +907,20 @@ class ProjectTransactionTest extends TestCase
             ['type' => 'sub_category', 'id' => $allowedProject->id],
         ]);
 
-        $globalAccount = Account::create([
+        $globalAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
             'name' => 'Global Wallet',
             'opening_balance' => '0.000',
         ]);
-        $projectAccount = Account::create([
+        $projectAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,
             'name' => 'Project Wallet',
             'opening_balance' => '0.000',
         ]);
-        $otherProjectAccount = Account::create([
+        $otherProjectAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $otherProject->id,
             'finance_scope_id' => $otherProject->finance_scope_id,
@@ -773,7 +1003,7 @@ class ProjectTransactionTest extends TestCase
         ?SubCategory $commonSubCategory = null,
         ?SubCategory $projectSubCategory = null,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $account->created_by_user_id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,

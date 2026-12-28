@@ -95,7 +95,7 @@ return new class extends Migration
         Schema::create('budgets', function (Blueprint $table): void {
             $table->id();
             $table->foreignId('user_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('sub_category_id')->constrained()->restrictOnDelete();
+            $table->foreignId('sub_category_id')->nullable()->constrained()->restrictOnDelete();
             $table->date('period_start')->index();
             $table->decimal('amount', 18, 3);
             $table->boolean('is_active')->default(true)->index();

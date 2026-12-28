@@ -14,6 +14,8 @@ use App\Services\Import\ImportScopeAccess;
 use App\Services\Import\PreviewImport;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use League\Flysystem\FilesystemException;
@@ -55,14 +57,17 @@ final class TransactionImportBatchController extends Controller
     {
         app(ImportScopeAccess::class)->authorize($request->user(), null, $organization);
 
-        return response()->streamDownload(function (): void {
+        try { $date = app(\App\Services\Scopes\BusinessClock::class)->today($organization->business_timezone); }
+        catch (\InvalidArgumentException) { abort(409, __('lang.business_timezone_unknown')); }
+
+        return response()->streamDownload(function () use ($date): void {
             $output = fopen('php://output', 'wb');
             if ($output === false) {
                 return;
             }
 
             fputcsv($output, ['account_id', 'sub_category_id', 'type', 'name', 'amount', 'transaction_date', 'due_date', 'reference', 'description']);
-            fputcsv($output, ['1', '1', 'expense', 'Sample expense', '100000.000', now()->toDateString(), '', 'SAMPLE-001', 'Template row']);
+            fputcsv($output, ['1', '1', 'expense', 'Sample expense', '100000.000', $date, '', 'SAMPLE-001', 'Template row']);
             fclose($output);
         }, 'finmanage-transactions-template.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
@@ -81,7 +86,8 @@ final class TransactionImportBatchController extends Controller
         if ($contents === false) {
             throw ValidationException::withMessages(['csvfile' => __('lang.csv_unreadable')]);
         }
-        $batch = app(PreviewImport::class)->handle($request->user(), $project, $contents, $file->getClientOriginalName(), $organization);
+        $batch = $this->withRetryNotice(fn () => app(PreviewImport::class)
+            ->handle($request->user(), $project, $contents, $file->getClientOriginalName(), $organization));
 
         return response()->json($this->payload($batch), 201);
     }
@@ -89,7 +95,8 @@ final class TransactionImportBatchController extends Controller
     private function show(Request $request, ?Project $project, string $id, ?FinanceScope $organization = null): JsonResponse
     {
         app(ImportBatchFeature::class)->assertAvailable($project);
-        $batch = app(ImportBatchLookup::class)->handle($request->user(), $project, $id, $organization);
+        $batch = $this->withRetryNotice(fn () => app(ImportBatchLookup::class)
+            ->handle($request->user(), $project, $id, $organization));
 
         return response()->json($this->payload($batch));
     }
@@ -99,9 +106,31 @@ final class TransactionImportBatchController extends Controller
         app(ImportBatchFeature::class)->assertAvailable($project);
         app(ImportScopeAccess::class)->authorize($request->user(), $project, $organization);
         $data = $request->validate(['digest' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/']]);
-        $batch = app(CommitImport::class)->handle($request->user(), $project, $id, $data['digest'], $organization);
+        $batch = $this->withRetryNotice(fn () => app(CommitImport::class)
+            ->handle($request->user(), $project, $id, $data['digest'], $organization));
 
         return response()->json($this->payload($batch));
+    }
+
+    private function withRetryNotice(callable $operation): mixed
+    {
+        try {
+            return $operation();
+        } catch (\Throwable $exception) {
+            for ($cause = $exception; $cause !== null; $cause = $cause->getPrevious()) {
+                if (! $cause instanceof QueryException) continue;
+                $driver = DB::connection($cause->getConnectionName())->getDriverName();
+                $state = (string) ($cause->errorInfo[0] ?? '');
+                $code = (int) ($cause->errorInfo[1] ?? 0);
+                if (($driver === 'mysql' && in_array($code, [1205, 1213], true))
+                    || ($driver === 'sqlite' && in_array($code, [5, 6], true))
+                    || ($driver === 'pgsql' && in_array($state, ['40001', '40P01'], true))) {
+                    throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException(__('lang.scope_change_retry'), $exception);
+                }
+            }
+
+            throw $exception;
+        }
     }
 
     /** @return array<string, mixed> */

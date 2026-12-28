@@ -42,7 +42,8 @@ class TeamInvitationAcceptTest extends TestCase
 
         $this->actingAs($invitee)
             ->post("/team-invitations/{$invitation->plainToken}/accept")
-            ->assertForbidden();
+            ->assertRedirect("/teams/{$team->code}");
+        $this->assertSame(1, FinanceScopeMember::query()->where('finance_scope_id', $team->id)->where('user_id', $invitee->id)->count());
     }
 
     public function test_decline_invite_does_not_create_active_member(): void

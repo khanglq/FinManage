@@ -80,7 +80,7 @@ test('marks an upcoming expense as paid', async ({ page }) => {
     await form.locator('#organization-transaction-category').selectOption(await form.locator('#organization-transaction-category option').nth(1).getAttribute('value'));
     await form.locator('#organization-transaction-name').fill(name);
     await form.locator('#organization-transaction-amount').fill('45000');
-    await form.locator('#organization-transaction-date').fill('2026-08-10');
+    await expect(form.locator('#organization-transaction-date')).toHaveCount(0);
     await form.locator('#organization-transaction-due').fill('2026-08-20');
 
     const createResponse = waitForAction(page, '/transactions', 'POST');

@@ -20,6 +20,32 @@ class TransactionCategoryOverrideTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_override_respects_both_project_and_organization_scope_fences(): void
+    {
+        $fixture = $this->fixture();
+        $service = app(TransactionCategoryOverrideService::class);
+        $projectScope = $fixture['project']->financeScope;
+        $org = $fixture['organization'];
+        $projectRevision = (int) $projectScope->fresh()->data_revision;
+        $orgRevision = (int) $org->fresh()->data_revision;
+        $override = $service->setOverride($fixture['transaction'], $org, $fixture['firstTarget'], $fixture['actor']);
+        $this->assertSame($projectRevision + 1, (int) $projectScope->fresh()->data_revision);
+        $this->assertSame($orgRevision + 1, (int) $org->fresh()->data_revision);
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'override-project-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $projectScope->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $projectScope->id)->update(['active_change_id' => $run]);
+        foreach ([fn () => $service->setOverride($fixture['transaction'], $org, $fixture['secondTarget'], $fixture['actor']),
+            fn () => $service->clearOverride($fixture['transaction'], $org, $fixture['actor'])] as $write) {
+            try {
+                $write();
+                $this->fail('An override must wait while either linked scope is being converted.');
+            } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+            $this->assertSame($fixture['firstTarget']->id, $override->fresh()->target_sub_category_id);
+        }
+    }
+
     public function test_transaction_category_override_schema_supports_one_override_per_target_scope(): void
     {
         $this->assertTrue(Schema::hasTable('transaction_category_overrides'));

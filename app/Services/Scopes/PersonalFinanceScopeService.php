@@ -34,6 +34,8 @@ final class PersonalFinanceScopeService
                 'status' => 'active',
                 'created_by_user_id' => $user->getKey(),
                 'name' => 'Personal Finance',
+                'currency_code' => app(\App\Services\Finance\CurrencyCatalog::class)->forNewScope(),
+                'business_timezone' => app(BusinessTimezone::class)->forNewScope(),
             ]);
         }, attempts: app(IdentityTransactionPolicy::class)->attempts());
     }

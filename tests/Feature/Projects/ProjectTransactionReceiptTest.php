@@ -24,6 +24,8 @@ class ProjectTransactionReceiptTest extends TestCase
 {
     use RefreshDatabase;
 
+    private ?string $receiptRunDirectory = null;
+
     public function test_project_receipt_download_uses_project_context_and_category_scope(): void
     {
         $fixture = $this->fixture();
@@ -88,11 +90,13 @@ class ProjectTransactionReceiptTest extends TestCase
     {
         $fixture = $this->fixture();
         $fixture['role']->givePermissionTo('transactions.create');
+        $firstInput = $this->putReceiptFile('first-receipt.png');
+        $replacementInput = $this->putReceiptFile('replacement-receipt.png');
 
         $this->actingAs($fixture['user'])
             ->post("/projects/{$fixture['project']->code}/transactions", $this->payload($fixture, [
                 'name' => 'Receipt upload transaction',
-                'receipt' => UploadedFile::fake()->image('first-receipt.png'),
+                'receipt' => new UploadedFile($firstInput, 'first-receipt.png', 'image/png', null, true),
             ]))
             ->assertRedirect()->assertSessionHasNoErrors();
 
@@ -105,7 +109,7 @@ class ProjectTransactionReceiptTest extends TestCase
         $this->actingAs($fixture['user'])
             ->put("/projects/{$fixture['project']->code}/transactions/{$transaction->id}", $this->payload($fixture, [
                 'name' => 'Receipt replaced transaction',
-                'receipt' => UploadedFile::fake()->image('replacement-receipt.png'),
+                'receipt' => new UploadedFile($replacementInput, 'replacement-receipt.png', 'image/png', null, true),
             ]))
             ->assertRedirect()->assertSessionHasNoErrors();
 
@@ -113,6 +117,8 @@ class ProjectTransactionReceiptTest extends TestCase
         $this->assertNotSame($firstPath, $transaction->receipt_path);
         $this->assertTrue(Storage::disk('local')->exists($firstPath));
         $this->assertTrue(Storage::disk('local')->exists($transaction->receipt_path));
+        $this->assertFileExists($firstInput);
+        $this->assertFileExists($replacementInput);
         $this->assertDatabaseHas('receipt_objects', ['transaction_id' => $transaction->id, 'storage_path' => $firstPath]);
     }
 
@@ -124,7 +130,7 @@ class ProjectTransactionReceiptTest extends TestCase
         foreach (['transactions.view', 'transactions.create', 'transactions.update'] as $permission) {
             Permission::findOrCreate($permission, 'web');
         }
-        config(['filesystems.disks.local.root' => base_path('.local-work/b06-project-receipts/'.Str::uuid().'/private')]);
+        config(['filesystems.disks.local.root' => $this->receiptRunDirectory().'/private']);
         app('filesystem')->forgetDisk('local');
         $tag = (string) Str::uuid();
         $owner = User::factory()->create();
@@ -180,14 +186,25 @@ class ProjectTransactionReceiptTest extends TestCase
         ];
     }
 
-    private function putReceiptFile(): string
+    private function putReceiptFile(string $name = 'receipt.png'): string
     {
-        $root = base_path('.local-work/b06-project-receipt-input/'.Str::uuid());
-        mkdir($root, 0777, true);
-        $path = $root.'/receipt.png';
+        $root = $this->receiptRunDirectory().'/input';
+        if (! is_dir($root)) {
+            mkdir($root, 0777, true);
+        }
+        $path = $root.'/'.$name;
+        if (file_exists($path)) {
+            throw new \RuntimeException('Receipt test input already exists.');
+        }
         file_put_contents($path, base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII='));
 
         return $path;
+    }
+
+    private function receiptRunDirectory(): string
+    {
+        return $this->receiptRunDirectory ??= base_path('.local-work/runs/phpunit/p01-quyen-project/'
+            .now()->setTimezone('Asia/Ho_Chi_Minh')->format('Ymd-His').'-test-'.Str::uuid());
     }
 
     /**

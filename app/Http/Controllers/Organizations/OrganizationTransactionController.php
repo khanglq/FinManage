@@ -11,6 +11,8 @@ use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
 use App\Models\SubCategory;
 use App\Models\Transaction;
+use App\Models\User;
+use App\Infrastructure\Auth\ScopedPermissionReadLock;
 use App\Modules\Cashbook\Application\RecordTransaction;
 use App\Queries\TransactionReportQuery;
 use App\Services\Auth\CategoryScopeService;
@@ -19,6 +21,7 @@ use App\Services\TransactionReceiptService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -27,6 +30,33 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class OrganizationTransactionController extends Controller
 {
+    public function dateResolution(Request $request, FinanceScope $organization): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'],
+            'time' => ['required', 'date_format:H:i:s'], 'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $organization->id], function () use ($organization, $data) {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $organization->id, $data['scope_settings_version']);
+            $zone = (string) FinanceScope::query()->findOrFail($organization->id)->business_timezone;
+            try {
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, didWrite: fn (): bool => false, authorizeBeforeConflict: function () use ($request, $organization): void {
+            $organization = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
+            $this->authorizeView($request, $organization);
+            app(\App\Services\Import\ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $organization->id);
+            abort_unless(app(ScopedPermissionReadLock::class)->allows($request->user(), $organization, 'transactions.view'), 403);
+        });
+    }
+
     public function index(Request $request, FinanceScope $organization, CategoryScopeService $categories): Response
     {
         $permissions = app(PermissionProvider::class);
@@ -36,7 +66,7 @@ class OrganizationTransactionController extends Controller
         $context = FinanceContext::organization($organization);
         $summary = app(TransactionReportQuery::class)->handle($request->user(), $filters, historical: true, context: $context);
         $query = Transaction::query()->forFinanceScope($organization)->withTrashed()
-            ->with(['account', 'subCategory.category', 'financeOperationLink'])->latest('transaction_date')->latest('id');
+            ->with(['account', 'subCategory.category', 'financeOperationLink'])->orderByEffectiveDate('desc')->latest('id');
         $categories->includingArchived()->applyToTransactions($query, $request->user(), $context);
         $this->applyFilters($query, $filters);
         $items = $query->paginate(15)->withQueryString()->through(fn (Transaction $transaction): array => [
@@ -46,7 +76,7 @@ class OrganizationTransactionController extends Controller
             'status' => $transaction->status,
             'amount' => $transaction->amount,
             'currency' => app(TransactionCurrencyReader::class)->resolve($transaction) ?? 'UNKNOWN',
-            'date' => $transaction->transaction_date?->toDateString(),
+            'date' => $transaction->effectiveDate()?->toDateString(),
             'due_date' => $transaction->due_date?->toDateString(),
             'account_id' => $transaction->account_id,
             'sub_category_id' => $transaction->sub_category_id,
@@ -95,23 +125,34 @@ class OrganizationTransactionController extends Controller
             ->when($includeVoided, fn ($query) => $query->withTrashed())->orderBy('id');
         $categories->includingArchived()->applyToTransactions($query, $request->user(), FinanceContext::organization($organization));
         $this->applyFilters($query, $filters);
-        return response()->streamDownload(function () use ($query, $includeVoided): void {
-            $output = fopen('php://output', 'wb');
-            if ($output === false) return;
-            $columns = ['account_id', 'sub_category_id', 'type', 'name', 'amount', 'transaction_date', 'due_date', 'reference', 'description'];
-            if ($includeVoided) array_push($columns, 'id', 'currency', 'status', 'is_voided');
-            fputcsv($output, $columns);
-            $query->chunkById(500, function ($transactions) use ($output, $includeVoided): void {
-                foreach ($transactions as $transaction) {
-                    $row = [$transaction->account_id, $transaction->sub_category_id, $transaction->type, $transaction->name,
-                        $transaction->amount, $transaction->transaction_date?->toDateString(), $transaction->due_date?->toDateString(),
-                        $transaction->reference, $transaction->description];
-                    if ($includeVoided) array_push($row, $transaction->id, app(TransactionCurrencyReader::class)->historical($transaction),
-                        $transaction->status, $transaction->trashed() ? '1' : '0');
-                    fputcsv($output, $row);
-                }
+        return response()->streamDownload(function () use ($query, $includeVoided, $organization, $request, $categories): void {
+            DB::transaction(function () use ($query, $includeVoided, $organization, $request, $categories): void {
+                $scope = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
+                $actor = User::query()->whereKey($request->user()?->id)->where('status', 'active')->lockForUpdate()->first();
+                $member = $actor && FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->exists();
+                abort_unless($member && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'transactions.view')
+                    && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'transactions.export'), 403);
+                app(\App\Services\Import\ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $scope->id);
+                abort_if($scope->active_change_id !== null, 409, __('lang.scope_change_in_progress'));
+                $categories->includingArchived()->applyToTransactions($query, $actor, FinanceContext::organization($scope));
+                $output = fopen('php://output', 'wb');
+                if ($output === false) return;
+                $columns = ['account_id', 'sub_category_id', 'type', 'name', 'amount', 'transaction_date', 'due_date', 'reference', 'description'];
+                if ($includeVoided) array_push($columns, 'id', 'currency', 'status', 'is_voided');
+                fputcsv($output, $columns);
+                $query->chunkById(500, function ($transactions) use ($output, $includeVoided): void {
+                    foreach ($transactions as $transaction) {
+                        $row = [$transaction->account_id, $transaction->sub_category_id, $transaction->type, $transaction->name,
+                            $transaction->amount, $transaction->transaction_date?->toDateString(), $transaction->due_date?->toDateString(),
+                            $transaction->reference, $transaction->description];
+                        if ($includeVoided) array_push($row, $transaction->id, app(TransactionCurrencyReader::class)->historical($transaction),
+                            $transaction->status, $transaction->trashed() ? '1' : '0');
+                        fputcsv($output, $row);
+                    }
+                });
+                fclose($output);
             });
-            fclose($output);
         }, 'finmanage-transactions.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
 
@@ -126,8 +167,8 @@ class OrganizationTransactionController extends Controller
     private function applyFilters(Builder $query, array $filters): void
     {
         foreach (['type', 'account_id', 'sub_category_id'] as $field) if (! empty($filters[$field])) $query->where($field, $filters[$field]);
-        if (! empty($filters['date_from'])) $query->whereDate('transaction_date', '>=', $filters['date_from']);
-        if (! empty($filters['date_to'])) $query->whereDate('transaction_date', '<=', $filters['date_to']);
+        if (! empty($filters['date_from'])) $query->whereEffectiveDate('>=', $filters['date_from']);
+        if (! empty($filters['date_to'])) $query->whereEffectiveDate('<=', $filters['date_to']);
         if (! empty($filters['search'])) {
             $search = '%'.trim($filters['search']).'%';
             $query->where(fn ($query) => $query->where('name', 'like', $search)
@@ -174,7 +215,7 @@ class OrganizationTransactionController extends Controller
             'project_sub_category_id' => ['prohibited'],
         ]);
 
-        $record->handle($request->user(), $organization, $data);
+        $record->handle($request->user(), $organization, $data, null, $request->input('scope_settings_version'), true);
 
         return back()->with('success', __('lang.transaction_created'));
     }
@@ -191,7 +232,7 @@ class OrganizationTransactionController extends Controller
             'global_sub_category_id' => ['prohibited'],
             'project_sub_category_id' => ['prohibited'],
         ]);
-        $record->handle($request->user(), $organization, $data, $transaction);
+        $record->handle($request->user(), $organization, $data, $transaction, $request->input('scope_settings_version'), true);
 
         return back()->with('success', __('lang.transaction_updated'));
     }
@@ -214,8 +255,13 @@ class OrganizationTransactionController extends Controller
     {
         $record->authorize($request->user(), $organization, 'transactions.pay');
         $data = $request->validate(['account_id' => ['sometimes', 'required', 'integer', 'min:1'],
-            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d', 'before_or_equal:today']]);
-        $record->pay($request->user(), $organization, $transaction, $data['account_id'] ?? null, $data['payment_date'] ?? null);
+            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
+            'date_resolutions' => ['sometimes', 'array:payment_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
+        $record->pay($request->user(), $organization, $transaction, $data['account_id'] ?? null, $data['payment_date'] ?? null,
+            $request->input('scope_settings_version'), true, $data['date_resolutions'] ?? []);
 
         return back()->with('success', __('lang.transaction_paid'));
     }

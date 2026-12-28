@@ -7,3 +7,8 @@ test('built-in role names are translated while custom role names are preserved',
     assert.equal(scopeRoleLabel('team-owner', translate), 'Chủ đội nhóm');
     assert.equal(scopeRoleLabel('Finance reviewer', translate), 'Finance reviewer');
 });
+
+test('team admin role is shown using the translated label', () => {
+    const translate = (key, fallback) => ({ team_admin_role: 'Quản trị viên' }[key] || fallback);
+    assert.equal(scopeRoleLabel('team-admin', translate), 'Quản trị viên');
+});

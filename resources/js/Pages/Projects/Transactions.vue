@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../composables/scopeDate.js';
 import AppFileInput from "../../Components/Form/AppFileInput.vue";
 import { useQuickCreate } from '../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
@@ -27,6 +29,7 @@ import { useI18nText } from '../../i18n';
 import { usePermissions } from '../../composables/usePermissions';
 import CsvImportWizard from '../../Components/CsvImportWizard.vue';
 
+const scopePage = useScopePage();
 const props = defineProps({
     project: { type: Object, required: true },
     items: { type: Object, required: true },
@@ -47,13 +50,15 @@ const showImportModal = ref(false);
 const pendingConfirmation = ref(null);
 const archivedAccount = ref(null);
 const form = useForm({
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion ?? 0,
     account_id: '',
     sub_category_id: '',
     type: 'expense',
     name: '',
     amount: '0.000',
-    transaction_date: new Date().toISOString().slice(0, 10),
+    transaction_date: scopeBusinessToday(scopePage.props.activeScope),
     due_date: '',
+    date_resolutions: {},
     reference: '',
     description: '',
     receipt: null,
@@ -61,6 +66,55 @@ const form = useForm({
 
 const transactions = computed(() => props.items.data || []);
 const basePath = computed(() => `/projects/${encodeURIComponent(props.project.code)}`);
+const dateChoices = ref({ transaction_date: { time: '00:00', candidates: [], message: '', loading: false },
+    due_date: { time: '00:00', candidates: [], message: '', loading: false } });
+
+function resetDateChoice(field) {
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    dateChoices.value[field] = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(form.scope_settings_version) });
+        const response = await fetch(`${basePath.value}/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (dateChoices.value[field] !== state || form[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        else if (!result.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (result.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!result.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch {
+        state.message = t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(field, offset) {
+    form.date_resolutions = { ...form.date_resolutions,
+        [field]: { time: `${dateChoices.value[field].time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const projectWritable = useProjectWritable(() => props.project);
 const exportUrl = computed(() => {
     const params = new URLSearchParams();
@@ -98,8 +152,8 @@ const projectCategoryOptions = computed(() => [
 const typeOptions = computed(() => [
     { value: 'income', label: t('income', 'Thu') },
     { value: 'expense', label: t('expense', 'Chi') },
-    { value: 'upcoming_income', label: t('upcoming_income', 'Thu sắp tới') },
-    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi sắp tới') },
+    { value: 'upcoming_income', label: t('upcoming_income', 'Thu dự kiến') },
+    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi dự kiến') },
 ]);
 
 function statusLabel(transaction) {
@@ -118,10 +172,13 @@ function resetEditor() {
     editingId.value = null;
     archivedAccount.value = null;
     form.reset();
+    resetDateChoice('transaction_date');
+    resetDateChoice('due_date');
+    form.scope_settings_version = scopePage.props.activeScope?.settingsVersion ?? 0;
     form.clearErrors();
     form.type = 'expense';
     form.amount = '0.000';
-    form.transaction_date = new Date().toISOString().slice(0, 10);
+    form.transaction_date = scopeBusinessToday(scopePage.props.activeScope);
     form.receipt = null;
 }
 
@@ -131,6 +188,9 @@ function openCreate() {
 }
 
 function edit(transaction) {
+    resetDateChoice('transaction_date');
+    resetDateChoice('due_date');
+    form.scope_settings_version = scopePage.props.activeScope?.settingsVersion ?? 0;
     editingId.value = transaction.id;
     archivedAccount.value = transaction.account || null;
     form.account_id = transaction.account?.id ? String(transaction.account.id) : '';
@@ -138,7 +198,7 @@ function edit(transaction) {
     form.type = transaction.type || 'expense';
     form.name = transaction.name || '';
     form.amount = transaction.amount || '0.000';
-    form.transaction_date = transaction.transaction_date || new Date().toISOString().slice(0, 10);
+    form.transaction_date = transaction.transaction_date || scopeBusinessToday(scopePage.props.activeScope);
     form.due_date = transaction.due_date || '';
     form.reference = transaction.reference || '';
     form.description = transaction.description || '';
@@ -154,17 +214,22 @@ function closeModal() {
 
 function submit() {
     const options = { preserveScroll: true, onSuccess: closeModal };
+    const normalizeDates = data => {
+        const planned = data.type.startsWith('upcoming_');
+        return { ...data, transaction_date: planned ? null : data.transaction_date,
+            date_resolutions: Object.fromEntries(Object.entries(data.date_resolutions).filter(([key]) => key === (planned ? 'due_date' : 'transaction_date'))) };
+    };
 
     if (editingId.value) {
         if (form.receipt) {
-            form.transform(data => ({ ...data, _method: 'PUT' })).post(`${basePath.value}/transactions/${editingId.value}`, options);
+            form.transform(data => ({ ...normalizeDates(data), _method: 'PUT' })).post(`${basePath.value}/transactions/${editingId.value}`, options);
         } else {
-            form.transform(data => data).put(`${basePath.value}/transactions/${editingId.value}`, options);
+            form.transform(normalizeDates).put(`${basePath.value}/transactions/${editingId.value}`, options);
         }
         return;
     }
 
-    form.transform(data => ({ ...data, expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency })).post(`${basePath.value}/transactions`, options);
+    form.transform(data => ({ ...normalizeDates(data), expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency })).post(`${basePath.value}/transactions`, options);
 }
 
 function destroyTransaction(transaction) {
@@ -244,7 +309,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (projectWritable.
                 </thead>
                 <tbody>
                     <tr v-for="transaction in transactions" :key="transaction.id" :data-testid="`project-transaction-row-${transaction.id}`">
-                        <td>{{ transaction.transaction_date || transaction.due_date || '—' }}</td>
+                        <td>{{ (transaction.type?.startsWith('upcoming_') ? transaction.due_date : transaction.transaction_date) || '—' }}</td>
                         <td><button type="button" class="btn btn-link text-start p-0 fw-semibold" @click="detail = transaction">{{ transaction.name }}</button></td>
                         <td>{{ transaction.account?.name || '—' }}</td>
                         <td data-testid="project-transaction-project-category-cell">{{ categoryLabel(transaction.project_sub_category) }}</td>
@@ -292,7 +357,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (projectWritable.
         <AppModal v-if="detail" show :title="detail.name" size="md" testid="project-transaction-detail" @close="detail = null">
             <dl class="row mb-0">
                 <dt class="col-5">{{ t('status', 'Trạng thái') }}</dt><dd class="col-7">{{ statusLabel(detail) }}</dd>
-                <dt class="col-5">{{ t('date', 'Ngày') }}</dt><dd class="col-7">{{ detail.transaction_date }}</dd>
+                <dt class="col-5">{{ detail.type?.startsWith('upcoming_') ? t('planned_transaction_date') : t('transaction_date') }}</dt><dd class="col-7">{{ (detail.type?.startsWith('upcoming_') ? detail.due_date : detail.transaction_date) || '—' }}</dd>
                 <dt class="col-5">{{ t('account', 'Tài khoản') }}</dt><dd class="col-7">{{ detail.account?.name }}</dd>
                 <dt class="col-5">{{ t('amount', 'Số tiền') }}</dt><dd class="col-7"><MoneyText :amount="detail.amount" :currency="detail.resolved_currency" /></dd>
                 <dt class="col-5">{{ t('project_category', 'Hạng mục dự án') }}</dt><dd class="col-7">{{ categoryLabel(detail.project_sub_category) }}</dd>
@@ -309,6 +374,7 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (projectWritable.
             @close="closeModal"
             @submit="submit"
         >
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <FormField id="project-transaction-account" :label="t('account', 'Tài khoản')" :error="form.errors.account_id" required>
                 <AppSelect id="project-transaction-account" v-model="form.account_id" :options="accountOptions" :placeholder="t('select_account', 'Chọn tài khoản')" searchable testid="project-transaction-account-select" />
             </FormField>
@@ -330,18 +396,18 @@ useQuickCreate('create', ['income', 'expense'], (type) => { if (projectWritable.
             </div>
             <div class="row g-3">
                 <div class="col-md-4">
-                    <FormField id="project-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required>
+                    <FormField id="project-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" :help="t('money_input_explanation')" required>
                         <input id="project-transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001">
                     </FormField>
                 </div>
-                <div class="col-md-4">
+                <div v-if="!form.type.startsWith('upcoming_')" class="col-md-4">
                     <FormField id="project-transaction-date" :label="t('date', 'Ngày')" :error="form.errors.transaction_date" required>
-                        <input id="project-transaction-date" v-model="form.transaction_date" class="form-control" type="date">
+                        <input id="project-transaction-date" v-model="form.transaction_date" class="form-control" type="date" @input="resetDateChoice('transaction_date')">
                     </FormField>
                 </div>
-                <div class="col-md-4">
-                    <FormField id="project-transaction-due-date" :label="t('due_date', 'Ngày đến hạn')" :error="form.errors.due_date">
-                        <input id="project-transaction-due-date" v-model="form.due_date" class="form-control" type="date">
+                <div v-else class="col-md-4">
+                    <FormField id="project-transaction-due-date" :label="t('planned_transaction_date')" :error="form.errors.due_date" required>
+                        <input id="project-transaction-due-date" v-model="form.due_date" class="form-control" type="date" @input="resetDateChoice('due_date')">
                     </FormField>
                 </div>
             </div>

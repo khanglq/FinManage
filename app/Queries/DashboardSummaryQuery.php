@@ -28,7 +28,14 @@ class DashboardSummaryQuery
         if ($context === null || ! $context->isGlobal()) {
             throw new \InvalidArgumentException('Dashboard summary requires an explicit organization context.');
         }
-        $date ??= CarbonImmutable::now();
+        if ($date === null) {
+            $scope = \App\Models\FinanceScope::query()->findOrFail($context->financeScopeId());
+            try {
+                $date = app(\App\Services\Scopes\BusinessClock::class)->localInstant($scope->business_timezone);
+            } catch (\InvalidArgumentException) {
+                abort(409, __('lang.business_timezone_unknown'));
+            }
+        }
         $start = $date->startOfMonth()->toDateString();
         $end = $date->endOfMonth()->toDateString();
         $canViewTransactions = $user->can('transactions.view');
@@ -100,7 +107,7 @@ class DashboardSummaryQuery
                 ? Transaction::query()
                     ->withinCategoryScope($user, $context)
                     ->with(['account:id,name,currency', 'subCategory.category'])
-                    ->latest('transaction_date')
+                    ->orderByEffectiveDate('desc')->latest('id')
                     ->limit(8)
                     ->get()
                 : collect(),
@@ -226,16 +233,14 @@ class DashboardSummaryQuery
         return Transaction::query()
             ->withinCategoryScope($user, $context)
             ->with(['account', 'subCategory.category'])
-            ->where(function ($query) use ($start, $end): void {
-                $query->whereBetween('transaction_date', [$start, $end])
-                    ->orWhereBetween('due_date', [$start, $end]);
-            })
-            ->orderBy('transaction_date')
+            ->whereEffectiveDate('>=', $start)
+            ->whereEffectiveDate('<=', $end)
+            ->orderByEffectiveDate()->orderBy('id')
             ->get()
             ->map(fn (Transaction $transaction): array => [
                 'id' => $transaction->id,
                 'title' => $transaction->name,
-                'date' => ($transaction->due_date ?: $transaction->transaction_date)?->toDateString(),
+                'date' => $transaction->effectiveDate()?->toDateString(),
                 'type' => $transaction->type,
                 'amount' => $transaction->amount,
                 'account' => $transaction->account?->name,
@@ -334,7 +339,7 @@ class DashboardSummaryQuery
                 ->forProject($project)
                 ->with(['account', 'subCategory.category'])
                 ->tap(fn (Builder $query): Builder => $this->applyProjectCategoryScope($query, $allowedSubCategoryIds))
-                ->latest('transaction_date')
+                ->orderByEffectiveDate('desc')
                 ->latest('id')
                 ->limit(5)
                 ->get()
@@ -348,6 +353,7 @@ class DashboardSummaryQuery
                     'amount' => $transaction->amount,
                     'currency' => app(TransactionCurrencyReader::class)->historical($transaction),
                     'transaction_date' => $transaction->transaction_date?->toDateString(),
+                    'display_date' => $transaction->effectiveDate()?->toDateString(),
                     'account' => $transaction->account?->name,
                     'project_category' => $this->projectTransactionCategoryLabel($transaction),
                 ]);
@@ -382,7 +388,7 @@ class DashboardSummaryQuery
                     ->take(5))
                 ->values(),
             'recent_transactions' => $recentTransactions
-                ->sortByDesc(fn (array $row): string => sprintf('%s-%012d', $row['transaction_date'] ?? '', (int) $row['id']))
+                ->sortByDesc(fn (array $row): string => sprintf('%s-%012d', $row['display_date'] ?? '', (int) $row['id']))
                 ->take(6)
                 ->values(),
         ];

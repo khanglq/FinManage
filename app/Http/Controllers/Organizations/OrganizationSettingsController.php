@@ -15,12 +15,16 @@ final class OrganizationSettingsController extends Controller
 {
     public function index(Request $request, FinanceScope $organization, OrganizationLifecycleService $service): Response
     {
-        abort_unless(config('finmanage.organization_lifecycle_enabled', false), 404);
+        $lifecycleEnabled = config('finmanage.organization_lifecycle_enabled', false);
+        if (! $lifecycleEnabled) {
+            app(\App\Services\Scopes\TimezoneChangePreview::class)->assertAuthorized($organization, $request->user());
+        }
         $service->assertOwner($request->user(), $organization);
         abort_unless(in_array($organization->status, ['active', 'archived'], true), 404);
         return Inertia::render('Organizations/Settings', [
             'organization' => $organization->only(['id', 'code', 'name', 'status']),
             'version' => $service->version($organization),
+            'lifecycleEnabled' => $lifecycleEnabled,
         ]);
     }
 

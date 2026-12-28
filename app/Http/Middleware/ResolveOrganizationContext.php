@@ -20,8 +20,8 @@ final class ResolveOrganizationContext
         $organization = $parameter instanceof FinanceScope ? $parameter : FinanceScope::query()->find($parameter);
         $activeMember = $organization && $request->user() && $request->user()->status === 'active'
             && $organization->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
-        $ownerSettings = $organization && $request->user() && $request->routeIs('organizations.settings.*')
-            && config('finmanage.organization_lifecycle_enabled', false)
+        $ownerSettings = $organization && $request->user() && ($request->routeIs('organizations.profile.*')
+            || ($request->routeIs('organizations.settings.*') && config('finmanage.organization_lifecycle_enabled', false)))
             && (int) $organization->owner_user_id === (int) $request->user()->id
             && $activeMember;
         abort_unless($organization && $organization->type === FinanceScopeType::Organization && $request->user()

@@ -32,16 +32,59 @@ const showFormModal = ref(false);
 const showDepositModal = ref(false);
 const pendingConfirmation = ref(null);
 const form = useForm({
+    scope_settings_version: page.props.activeScope?.settingsVersion ?? 0,
     account_id: '',
     name: '',
     opening_amount: '0.000',
     target_amount: '',
     deposit_amount: '0.000',
     target_date: '',
+    date_resolutions: {},
     status: 'active',
     description: '',
 });
-const depositForm = useForm({ amount: '', recorded_on: '', idempotency_key: '' });
+const depositForm = useForm({ amount: '', recorded_on: '', idempotency_key: '', date_resolutions: {}, scope_settings_version: page.props.activeScope?.settingsVersion ?? 0 });
+const goalChoice = ref({ time: '00:00', candidates: [], message: '', loading: false });
+const depositChoice = ref({ time: '00:00', candidates: [], message: '', loading: false });
+function resetChoice(deposit = false) {
+    const state = deposit ? depositChoice : goalChoice;
+    const target = deposit ? depositForm : form;
+    state.value = { time: '00:00', candidates: [], message: '', loading: false };
+    target.date_resolutions = {};
+}
+async function findDateChoices(deposit = false) {
+    const stateRef = deposit ? depositChoice : goalChoice;
+    const target = deposit ? depositForm : form;
+    const field = deposit ? 'recorded_on' : 'target_date';
+    const state = stateRef.value;
+    const date = target[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    target.date_resolutions = {};
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(target.scope_settings_version) });
+        const response = await fetch(`${props.goalBasePath}/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (stateRef.value !== state || target[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        else if (!result.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (result.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!result.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch { state.message = t('scope_date_choice_failed'); }
+    finally { state.loading = false; }
+}
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const totalTarget = computed(() => props.goals.reduce((sum, goal) => sum + Number(goal.target_amount || 0), 0));
 const totalProgress = computed(() => props.goals.reduce((sum, goal) => sum + Number(goal.progress_amount || 0), 0));
 const activeGoals = computed(() => props.goals.filter((goal) => goal.status === 'active').length);
@@ -69,6 +112,8 @@ const copyText = computed(() => props.goals.map((goal) => [
 function resetEditor() {
     editingId.value = null;
     form.reset();
+    resetChoice();
+    form.scope_settings_version = page.props.activeScope?.settingsVersion ?? 0;
     form.clearErrors();
 }
 
@@ -107,6 +152,9 @@ function edit(goal) {
         return;
     }
 
+    resetChoice();
+    form.clearErrors();
+    form.scope_settings_version = page.props.activeScope?.settingsVersion ?? 0;
     editingId.value = goal.id;
     form.account_id = goal.account_id ? String(goal.account_id) : '';
     form.name = goal.name;
@@ -126,7 +174,9 @@ function openDeposit(goal) {
 
     depositGoal.value = goal;
     depositForm.reset();
-    Object.assign(depositForm, newGoalProgressIntent());
+    resetChoice(true);
+    depositForm.scope_settings_version = page.props.activeScope?.settingsVersion ?? 0;
+    Object.assign(depositForm, newGoalProgressIntent(page.props.activeScope));
     depositForm.clearErrors();
     showDepositModal.value = true;
 }
@@ -230,13 +280,13 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                         </div>
                     </div>
                     <div class="small text-muted my-2">
-                        <MoneyText :amount="goal.progress_amount" /> / <MoneyText :amount="goal.target_amount" />
+                        <MoneyText :amount="goal.progress_amount" :currency="page.props.activeScope?.currency || 'UNKNOWN'" /> / <MoneyText :amount="goal.target_amount" :currency="page.props.activeScope?.currency || 'UNKNOWN'" />
                     </div>
                     <div class="progress mb-2" style="height: 8px;">
                         <div class="progress-bar bg-success" :style="{ width: `${goal.progress_percent}%` }" />
                     </div>
-                    <span class="small">{{ t('remaining', 'Còn lại') }} <MoneyText :amount="goal.remaining_amount" /></span>
-                    <GoalProgressHistory :entries="goal.progress_history" :currency="goal.account?.currency" />
+                    <span class="small">{{ t('remaining', 'Còn lại') }} <MoneyText :amount="goal.remaining_amount" :currency="page.props.activeScope?.currency || 'UNKNOWN'" /></span>
+                    <GoalProgressHistory :entries="goal.progress_history" :currency="page.props.activeScope?.currency || 'UNKNOWN'" />
                 </div>
                 <EmptyState v-if="goals.length === 0" :title="t('empty_goals', 'Chưa có mục tiêu')" :message="t('empty_goals_message', 'Tạo mục tiêu để theo dõi tiến độ tích lũy.')" />
             </div>
@@ -251,6 +301,7 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             @close="closeFormModal"
             @submit="submit"
         >
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <FormField id="goal-name" :label="t('goal_name', 'Tên mục tiêu')" :error="form.errors.name" required>
                 <input id="goal-name" v-model="form.name" class="form-control" :placeholder="t('goal_name', 'Tên mục tiêu')">
             </FormField>
@@ -280,8 +331,9 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                 <input id="goal-target" v-model="form.target_amount" class="form-control" type="number" step="0.001" :placeholder="t('target_amount', 'Số tiền mục tiêu')">
             </FormField>
             <FormField id="goal-date" :label="t('target_date', 'Ngày mục tiêu')" :error="form.errors.target_date">
-                <input id="goal-date" v-model="form.target_date" class="form-control" type="date">
+                <input id="goal-date" v-model="form.target_date" class="form-control" type="date" @input="resetChoice()">
             </FormField>
+
             <FormField id="goal-status" :label="t('status', 'Trạng thái')" :error="form.errors.status">
                 <AppSelect
                     id="goal-status"
@@ -305,9 +357,11 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             @close="closeDepositModal"
             @submit="deposit"
         >
+            <div v-if="depositForm.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ depositForm.errors.scope_settings_version }}</div>
             <FormField id="goal-deposit-amount" :label="t('goal_deposit_amount', 'Số tiền nạp')" :error="depositForm.errors.amount" required>
                 <input id="goal-deposit-amount" v-model="depositForm.amount" class="form-control" type="number" step="0.001" :placeholder="t('goal_deposit_amount', 'Số tiền nạp')">
             </FormField>
+            <p v-if="depositForm.errors.recorded_on" class="text-danger" role="alert">{{ depositForm.errors.recorded_on }}</p>
             <p v-if="depositForm.errors.idempotency_key" class="text-danger" role="alert">{{ depositForm.errors.idempotency_key }}</p>
         </FormModalShell>
 

@@ -12,13 +12,16 @@ use App\Models\User;
 use App\Services\Invitations\InvitationLifetime;
 use App\Services\Invitations\InvitationMailDelivery;
 use App\Services\Invitations\InvitationTokenLookup;
+use App\Services\Organizations\OrganizationAccessAudit;
 use App\Services\Scopes\IdentityTransactionPolicy;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class TeamInvitationService
 {
@@ -126,7 +129,14 @@ final class TeamInvitationService
 
     public function accept(string $plainToken, User $user): FinanceScopeInvitation
     {
-        $invitation = $this->resolve($plainToken);
+        $invitation = app(InvitationTokenLookup::class)->find($plainToken);
+        if (! $invitation || ! in_array($invitation->status, ['pending', 'accepted'], true)) {
+            throw new AuthorizationException(__('lang.invitation_invalid'));
+        }
+        if ($invitation->status === 'pending' && $invitation->expires_at->lessThanOrEqualTo(now())) {
+            $this->resolve($plainToken); // Preserve the existing expired-status handling.
+        }
+        $this->assertTeam($invitation->financeScope);
         $this->authorizeInvitee($invitation, $user);
 
         return DB::transaction(function () use ($invitation, $user, $plainToken): FinanceScopeInvitation {
@@ -134,10 +144,20 @@ final class TeamInvitationService
             app(TeamInvitationAccessGuard::class)->assertActive($team);
             $invitation = FinanceScopeInvitation::query()->with(['financeScope', 'role'])->lockForUpdate()->findOrFail($invitation->id);
             $user = User::query()->lockForUpdate()->findOrFail($user->id);
-            if ($invitation->status !== 'pending' || ! Hash::check($plainToken, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
+            if (! Hash::check($plainToken, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
                 throw new AuthorizationException(__('lang.invitation_invalid'));
             }
             $this->authorizeInvitee($invitation, $user);
+            if ($invitation->status === 'accepted') {
+                $acceptedByUser = DB::table('finance_scope_access_audits')->where('finance_scope_id', $team->id)
+                    ->where('invitation_id', $invitation->id)->where('target_user_id', $user->id)
+                    ->where('action', 'invitation.accepted')->exists();
+                $activeMember = FinanceScopeMember::query()->where('finance_scope_id', $team->id)
+                    ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
+                if (! $acceptedByUser || ! $activeMember) throw new AuthorizationException(__('lang.invitation_invalid'));
+                return $invitation;
+            }
+            if ($invitation->status !== 'pending') throw new AuthorizationException(__('lang.invitation_invalid'));
             $role = Role::query()->where('finance_scope_id', $team->id)->where('name', $invitation->role_key)
                 ->where('name', '!=', 'team-owner')->lockForUpdate()->find($invitation->role_id);
             if (! $role) {
@@ -147,6 +167,9 @@ final class TeamInvitationService
                 ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
             if ($activeMember) {
                 throw ValidationException::withMessages(['invitation' => __('lang.invitation_already_team_member')]);
+            }
+            if ($user->email_verified_at === null) {
+                $user->forceFill(['email_verified_at' => now()])->save();
             }
             $claimed = FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
                 ->where('token_hash', $invitation->token_hash)->where('expires_at', '>', now())
@@ -159,6 +182,8 @@ final class TeamInvitationService
                 $user,
                 $invitation->role_key ?: 'team-member',
             );
+            app(OrganizationAccessAudit::class)->record($team, $user, 'invitation.accepted', targetUserId: (int) $user->id,
+                roleId: (int) $role->id, invitationId: (int) $invitation->id);
 
             return $invitation->refresh();
         }, attempts: app(IdentityTransactionPolicy::class)->attempts());
@@ -169,14 +194,23 @@ final class TeamInvitationService
         $invitation = $this->resolve($plainToken);
         $this->authorizeInvitee($invitation, $user);
 
-        $claimed = FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
-            ->where('token_hash', $invitation->token_hash)->where('expires_at', '>', now())
-            ->update(['status' => 'declined', 'declined_at' => now()]);
-        if ($claimed !== 1) {
-            throw new AuthorizationException(__('lang.invitation_invalid'));
-        }
+        return app(ScopeWriteFence::class)->run([(int) $invitation->finance_scope_id], function () use ($invitation, $plainToken, $user): FinanceScopeInvitation {
+            $team = FinanceScope::query()->findOrFail($invitation->finance_scope_id);
+            $current = FinanceScopeInvitation::query()->lockForUpdate()->findOrFail($invitation->id);
+            $user = User::query()->lockForUpdate()->findOrFail($user->id);
+            $this->authorizeInvitee($current, $user);
+            if (! Hash::check($plainToken, $current->token_hash)) {
+                throw new AuthorizationException(__('lang.invitation_invalid'));
+            }
+            $claimed = FinanceScopeInvitation::query()->whereKey($current->id)->where('finance_scope_id', $team->id)
+                ->where('status', 'pending')->where('token_hash', $current->token_hash)->where('expires_at', '>', now())
+                ->update(['status' => 'declined', 'declined_at' => now()]);
+            if ($claimed !== 1) {
+                throw new AuthorizationException(__('lang.invitation_invalid'));
+            }
 
-        return $invitation->refresh();
+            return $current->refresh();
+        });
     }
 
     public function revoke(FinanceScopeInvitation $invitation, User $actor): FinanceScopeInvitation
@@ -207,9 +241,15 @@ final class TeamInvitationService
         }
 
         if ($invitation->expires_at->lessThanOrEqualTo(now())) {
-            FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
-                ->where('token_hash', $invitation->token_hash)->where('expires_at', '<=', now())
-                ->update(['status' => 'expired']);
+            try {
+                app(ScopeWriteFence::class)->run([(int) $invitation->finance_scope_id], fn (): bool =>
+                    FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
+                        ->where('token_hash', $invitation->token_hash)->where('expires_at', '<=', now())
+                        ->update(['status' => 'expired']) === 1,
+                    didWrite: static fn (bool $updated): bool => $updated);
+            } catch (ConflictHttpException) {
+                // Expiry is already effective; defer only the status write until the fence clears.
+            }
 
             throw new AuthorizationException(__('lang.invitation_expired_message'));
         }
@@ -221,10 +261,10 @@ final class TeamInvitationService
 
     private function authorizeInvitee(FinanceScopeInvitation $invitation, User $user): void
     {
-        if ($user->trashed() || $user->status !== 'active' || $user->email_verified_at === null) {
+        if ($user->trashed() || $user->status !== 'active') {
             throw new AuthorizationException(__('lang.invitation_account_inactive'));
         }
-        if (Str::lower($user->email) !== Str::lower($invitation->email)) {
+        if (Str::lower(trim($user->email)) !== Str::lower(trim($invitation->email))) {
             throw new AuthorizationException(__('lang.invitation_wrong_email'));
         }
     }

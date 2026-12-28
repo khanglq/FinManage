@@ -15,6 +15,8 @@ class TeamTransactionSplit extends Model
 
     public const STATUS_VOIDED = 'voided';
 
+    public const STATUS_SUPERSEDED = 'superseded';
+
     protected $fillable = [
         'transaction_id',
         'finance_scope_id',
@@ -30,6 +32,7 @@ class TeamTransactionSplit extends Model
     {
         return [
             'amount' => 'decimal:3',
+            'currency_generation' => 'integer',
         ];
     }
 

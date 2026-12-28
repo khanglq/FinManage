@@ -15,6 +15,8 @@ import { useDirtyForm } from '../../composables/useDirtyForm';
 const props = defineProps({
     settings: Array,
     application: Object,
+    catalogVersion: Number,
+    currencyCatalog: { type: Array, required: true },
     profile: Object,
     canManageUsers: Boolean,
     canManageRoles: Boolean,
@@ -43,6 +45,8 @@ const adminLinks = computed(() => [
 
 const applicationForm = useForm({
     company: props.application.company || 'FinManage',
+    catalog_version: props.catalogVersion,
+    currency_enabled: Object.fromEntries(props.currencyCatalog.map(({ code, enabled }) => [code, enabled])),
     currency: props.application.currency || 'VND',
     amount_decimals: props.application.amount_decimals ?? 3,
     date_format: props.application.date_format || 'Y-m-d',
@@ -70,7 +74,10 @@ function saveApplication() {
         .post('/settings/application', {
             forceFormData: true,
             preserveScroll: true,
-            onSuccess: () => applicationForm.reset('logo'),
+            onSuccess: ({ props: updated }) => {
+                applicationForm.catalog_version = updated.catalogVersion;
+                applicationForm.reset('logo');
+            },
         });
 }
 
@@ -163,9 +170,25 @@ function saveProfile() {
                         </FormField>
                         <div class="row g-2">
                             <div class="col-sm-6">
-                                <FormField id="settings-currency" :label="t('currency', 'Currency')" :error="applicationForm.errors.currency">
-                                    <input id="settings-currency" v-model="applicationForm.currency" class="form-control text-uppercase" maxlength="3">
-                                </FormField>
+                                <details data-testid="admin-currency" :open="Boolean(applicationForm.errors.currency || applicationForm.errors.currency_enabled)">
+                                    <summary>{{ t('advanced_options') }}</summary>
+                                    <p class="form-text">{{ t('currency_catalog_help') }}</p>
+                                    <fieldset class="mb-2">
+                                        <legend class="form-label fs-6">{{ t('currency_catalog_available') }}</legend>
+                                        <label v-for="item in currencyCatalog" :key="item.code" class="form-check form-check-inline">
+                                            <input v-model="applicationForm.currency_enabled[item.code]" type="checkbox" class="form-check-input" :data-testid="`currency-${item.code}`">
+                                            <span class="form-check-label">{{ item.code }}</span>
+                                        </label>
+                                        <p v-if="applicationForm.errors.currency_enabled" class="text-danger" role="alert">{{ applicationForm.errors.currency_enabled }}</p>
+                                    </fieldset>
+                                    <FormField id="settings-currency" :label="t('currency_default')" :error="applicationForm.errors.currency">
+                                        <select id="settings-currency" v-model="applicationForm.currency" class="form-select">
+                                            <option v-for="item in currencyCatalog" :key="item.code" :value="item.code" :disabled="!applicationForm.currency_enabled[item.code]">
+                                                {{ item.code }}
+                                            </option>
+                                        </select>
+                                    </FormField>
+                                </details>
                             </div>
                             <div class="col-sm-6">
                                 <FormField id="settings-decimals" :label="t('amount_decimals', 'Decimal places')" :error="applicationForm.errors.amount_decimals">
@@ -197,6 +220,7 @@ function saveProfile() {
                                 </FormField>
                             </div>
                         </div>
+                        <div v-if="applicationForm.errors.catalog_version" class="alert alert-warning" role="alert">{{ applicationForm.errors.catalog_version }}</div>
                         <button class="btn btn-primary justify-self-start" :disabled="applicationForm.processing">{{ t('save_settings', 'Save settings') }}</button>
                     </form>
                 </ContentCard>

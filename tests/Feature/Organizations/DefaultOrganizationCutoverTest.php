@@ -26,6 +26,21 @@ class DefaultOrganizationCutoverTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_explicit_organization_and_personal_reads_do_not_create_the_default_organization(): void
+    {
+        $this->seed(\Database\Seeders\PermissionSeeder::class);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('type', 'organization')
+            ->where('code', DefaultOrganizationScopeService::CODE)->delete();
+        $actor = User::factory()->create(['status' => 'active']);
+        $organization = app(\App\Services\Scopes\OrganizationScopeService::class)->create($actor, [
+            'name' => 'Explicit organization', 'code' => 'EXPLICIT-ORG', 'description' => 'Test organization',
+        ]);
+        $this->assertDatabaseMissing('finance_scopes', ['type' => 'organization', 'code' => DefaultOrganizationScopeService::CODE]);
+        $this->actingAs($actor)->get('/organizations/'.$organization->code.'/transactions')->assertOk();
+        $this->get('/personal/finance')->assertOk();
+        $this->assertDatabaseMissing('finance_scopes', ['type' => 'organization', 'code' => DefaultOrganizationScopeService::CODE]);
+    }
+
     public function test_default_organization_transaction_routes_enforce_permission_before_validation(): void
     {
         foreach (['transactions.view', 'transactions.create', 'transactions.import'] as $permission) {
@@ -113,7 +128,9 @@ class DefaultOrganizationCutoverTest extends TestCase
         app(PermissionProvider::class)->runInSystem(fn () => $actor->assignRole($role));
         $scope = app(DefaultOrganizationScopeService::class)->getOrCreate();
 
-        $this->actingAs($actor)->get('/organizations/'.$scope->code.'/transactions')->assertForbidden();
+        // The organization context hides workspaces from non-members with 404;
+        // a system role alone must not bypass that membership boundary.
+        $this->actingAs($actor)->get('/organizations/'.$scope->code.'/transactions')->assertNotFound();
         $this->get('/transactions')->assertNotFound();
         $this->expectException(HttpException::class);
         app(RecordTransaction::class)->authorize($actor, $scope);

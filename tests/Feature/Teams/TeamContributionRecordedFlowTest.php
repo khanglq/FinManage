@@ -27,6 +27,74 @@ class TeamContributionRecordedFlowTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_recorded_contribution_resolves_repeated_midnight_and_replays_same_choice(): void
+    {
+        [$team, $owner, $member] = $this->teamWithMember();
+        $this->configureTeamDefaults($team, $owner);
+        $team->update(['business_timezone' => 'America/Havana']);
+        $url = "/teams/{$team->code}/contributions/record";
+        $choicesUrl = "/teams/{$team->code}/contributions/date-resolution?date=2020-11-01&time=00%3A00%3A00&scope_settings_version=";
+        $this->actingAs($owner)->getJson($choicesUrl.'0')->assertOk()->assertJsonCount(2, 'candidates');
+        $this->getJson($choicesUrl.'1')->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $input = ['idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '100', 'contributed_at' => '2020-11-01', 'scope_settings_version' => 0,
+            'date_resolutions' => ['contributed_at' => ['time' => '00:00:00', 'offset_seconds' => -18000]]];
+        $invalid = $input;
+        $invalid['date_resolutions']['contributed_at']['offset_seconds'] = 0;
+        $this->actingAs($owner)->postJson($url, $invalid)->assertUnprocessable()->assertJsonValidationErrors('contributed_at');
+        $this->assertDatabaseCount('finance_operations', 0);
+        $this->postJson($url, $input)->assertRedirect()->assertSessionHasNoErrors();
+        $operation = \App\Models\FinanceOperation::query()->firstOrFail();
+        $contribution = $operation->teamContribution;
+        $transaction = $operation->transactionLinks->sole()->transaction;
+        foreach (['team_contribution' => $contribution->id, 'transaction' => $transaction->id] as $type => $id) {
+            $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $team->id, 'entity_type' => $type, 'entity_id' => $id,
+                'field_key' => $type === 'transaction' ? 'transaction_date' : 'contributed_at', 'source_kind' => 'explicit_local',
+                'origin_offset_seconds' => -18000, 'instant_utc' => '2020-11-01 05:00:00.000000']);
+        }
+        $this->postJson($url, $input)->assertRedirect();
+        $input['date_resolutions']['contributed_at']['offset_seconds'] = -14400;
+        $this->postJson($url, $input)->assertStatus(409);
+        $this->assertDatabaseCount('finance_operations', 1);
+    }
+
+    public function test_recorded_contribution_rejects_stale_scope_settings_but_allows_replay(): void
+    {
+        [$team, $owner, $member] = $this->teamWithMember();
+        $this->configureTeamDefaults($team, $owner);
+        $service = app(TeamContributionService::class);
+        $input = [
+            'idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '100', 'contributed_at' => '2026-07-06', 'scope_settings_version' => 0,
+        ];
+        $first = $service->recordByTeam($owner, $team, $input);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['settings_version' => 1]);
+        $this->assertSame($first->id, $service->recordByTeam($owner, $team->fresh(), $input)->id);
+
+        try {
+            $service->recordByTeam($owner, $team->fresh(), [...$input, 'idempotency_key' => (string) Str::uuid()]);
+            $this->fail('A stale form cannot create a contribution.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('scope_settings_version', $exception->errors());
+        }
+        $this->assertDatabaseCount('finance_operations', 1);
+        $service->recordByTeam($owner, $team->fresh(), [...$input, 'idempotency_key' => (string) Str::uuid(), 'scope_settings_version' => 1]);
+        $this->assertDatabaseCount('finance_operations', 2);
+    }
+
+    public function test_recorded_contribution_request_passes_scope_version_to_service(): void
+    {
+        [$team, $owner, $member] = $this->teamWithMember();
+        $this->configureTeamDefaults($team, $owner);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['settings_version' => 1]);
+
+        $this->actingAs($owner)->postJson("/teams/{$team->code}/contributions/record", [
+            'idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '100', 'contributed_at' => '2026-07-06', 'scope_settings_version' => 0,
+        ])->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertDatabaseCount('finance_operations', 0);
+    }
+
     public function test_team_recorded_contribution_uses_authorized_active_override_dimensions(): void
     {
         [$team, $owner, $member] = $this->teamWithMember();

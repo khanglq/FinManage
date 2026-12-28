@@ -44,8 +44,8 @@ const typeOptions = computed(() => [
     { value: '', label: t('all_types', 'Tất cả loại') },
     { value: 'income', label: t('income', 'Thu') },
     { value: 'expense', label: t('expense', 'Chi') },
-    { value: 'upcoming_income', label: t('upcoming_income', 'Thu sắp tới') },
-    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi sắp tới') },
+    { value: 'upcoming_income', label: t('upcoming_income', 'Thu dự kiến') },
+    { value: 'upcoming_expense', label: t('upcoming_expense', 'Chi dự kiến') },
 ]);
 const exportUrl = () => {
     const params = new URLSearchParams({ account_id: props.account.id, include_voided: '1' });

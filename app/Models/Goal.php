@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\HasFinanceScope;
+use App\Models\Concerns\HasScopedDateAnchors;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -13,7 +14,11 @@ use Illuminate\Validation\ValidationException;
 class Goal extends Model
 {
     use HasFinanceScope;
+    use HasScopedDateAnchors;
     use SoftDeletes;
+
+    protected function scopedDateFields(): array { return ['target_date']; }
+    protected function scopedDateEntityType(): string { return 'goal'; }
 
     protected $fillable = [
         'created_by_user_id',
@@ -39,6 +44,31 @@ class Goal extends Model
             'deposit_amount' => 'decimal:3',
             'target_date' => 'date',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        static::saving(function (Goal $goal): void {
+            $currency = FinanceScope::query()->whereKey($goal->finance_scope_id)->value('currency_code');
+            if ($currency === null) {
+                if (! $goal->exists || $goal->isDirty(['opening_amount', 'target_amount', 'deposit_amount', 'account_id'])) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['currency' => __('lang.scope_currency_unreconciled')]);
+                }
+
+                return;
+            }
+            if ($goal->account_id) {
+                $account = Account::withTrashed()->whereKey($goal->account_id)->where('finance_scope_id', $goal->finance_scope_id)->first();
+                if (! $account || $account->currency !== $currency) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['account_id' => __('lang.transaction_currency_mismatch')]);
+                }
+            }
+            foreach (['opening_amount', 'target_amount', 'deposit_amount'] as $field) {
+                if ((! $goal->exists || $goal->isDirty($field)) && $goal->$field !== null) {
+                    app(\App\Services\Finance\MoneyAmountPrecision::class)->assertAllowed((string) $goal->$field, $currency, $field);
+                }
+            }
+        });
     }
 
     public function creator(): BelongsTo

@@ -5,10 +5,13 @@ namespace App\Services\Reports;
 use App\Contracts\Auth\PermissionProvider;
 use App\Enums\TransactionType;
 use App\Finance\FinanceContext;
+use App\Infrastructure\Auth\ScopedPermissionReadLock;
+use App\Infrastructure\Auth\CategoryScopeSnapshotLock;
 use App\Models\FinanceCategoryMapping;
 use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
 use App\Models\Project;
+use App\Models\RoleCategoryPermission;
 use App\Models\SubCategory;
 use App\Models\Transaction;
 use App\Models\User;
@@ -18,6 +21,7 @@ use Brick\Math\BigDecimal;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
@@ -39,19 +43,44 @@ final class RollUpReportService
      */
     public function handle(FinanceScope $organization, User $actor, array $filters = []): array
     {
+        // Keep the transaction and its separately loaded time anchor in the same
+        // consistent snapshot while current authorization is revalidated below.
+        return DB::transaction(function () use ($organization, $actor, $filters): array {
+            // Route binding may have happened before a timezone change committed.
+            // Read the scope itself in the same snapshot as mappings and anchors.
+            $current = FinanceScope::query()->findOrFail($organization->id);
+
+            return $this->handleSnapshot($current, $actor, $filters);
+        });
+    }
+
+    private function handleSnapshot(FinanceScope $organization, User $actor, array $filters): array
+    {
+        if ($organization->active_change_id !== null) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException(__('lang.scope_change_in_progress'));
+        }
         $dates = $this->normalizeFilters($filters);
         $source = $filters['source'] ?? 'all';
         if (! in_array($source, ['all', 'direct', 'project'], true)) {
             throw \Illuminate\Validation\ValidationException::withMessages(['source' => __('validation.in', ['attribute' => 'source'])]);
         }
-        $canViewAllProjectReports = $this->canViewOrganizationRollup($actor, $organization);
+        $canViewOrganizationRollup = $this->canViewOrganizationRollup($actor, $organization);
         $resolvedTransactions = $source === 'project' ? collect()
-            : $this->resolvedDirectTransactions($organization, $actor, $dates, $canViewAllProjectReports);
+            : $this->resolvedDirectTransactions($organization, $actor, $dates, $canViewOrganizationRollup);
 
         if ($source !== 'direct') {
-            foreach ($this->reportableChildProjects($organization, $actor, $canViewAllProjectReports) as $project) {
+            foreach ($this->reportableChildProjects($organization, $actor) as $project) {
+                $projectScope = $project->financeScope;
+                if ($projectScope?->active_change_id !== null) {
+                    // Do not disclose the state of a Project whose access was revoked
+                    // after the consistent snapshot was established.
+                    $member = FinanceScopeMember::query()->where('finance_scope_id', $projectScope->id)
+                        ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->exists();
+                    if (! $member || ! app(ScopedPermissionReadLock::class)->allows($actor, $projectScope, 'reports.categories.view')) continue;
+                    throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException(__('lang.scope_change_in_progress'));
+                }
                 $resolvedTransactions = $resolvedTransactions->merge(
-                    $this->resolvedProjectTransactions($organization, $actor, $project, $dates, $canViewAllProjectReports),
+                    $this->resolvedProjectTransactions($organization, $actor, $project, $dates),
                 );
             }
         }
@@ -61,11 +90,15 @@ final class RollUpReportService
             ->when($dates['type'], fn (Collection $items, string $type): Collection => $items->where('type', $type))
             ->when($dates['currency'], fn (Collection $items, string $currency): Collection => $items->where('currency', $currency))
             ->values();
+        $resolvedTransactions = $this->revalidateProjectTransactions($organization, $actor, $resolvedTransactions);
         $rows = $this->rows($resolvedTransactions);
         $known = $resolvedTransactions->where('currency', '!=', 'UNKNOWN');
         $groups = $known->groupBy('currency');
         if ($resolvedTransactions->isEmpty() && $dates['currency'] !== 'UNKNOWN') {
-            $groups->put($dates['currency'] ?? (string) config('finmanage.currency', 'VND'), collect());
+            $emptyCurrency = $dates['currency'] ?? $organization->currency_code;
+            if (is_string($emptyCurrency) && preg_match('/^[A-Z]{3}$/', $emptyCurrency)) {
+                $groups->put($emptyCurrency, collect());
+            }
         }
         $totalsByCurrency = $groups->sortKeys()->map(function (Collection $items): array {
             $income = $this->sumAmounts($items->where('type', TransactionType::Income->value)->pluck('amount'));
@@ -146,20 +179,33 @@ final class RollUpReportService
         User $actor,
         Project $project,
         array $dates,
-        bool $canViewAllProjectReports,
     ): Collection {
+        $intervals = null;
+        if ($dates['date_from'] || $dates['date_to']) {
+            try {
+                $intervals = \App\Services\Scopes\ScopeDateRange::utcIntervals($dates['date_from'], $dates['date_to'], (string) $organization->business_timezone);
+            } catch (\InvalidArgumentException) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'date_from' => __('lang.business_timezone_unknown'),
+                ]);
+            }
+        }
         $transactions = Transaction::query()
             ->forProject($project)
             ->where('status', 'settled')
             ->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value])
-            ->when($dates['date_from'], fn (Builder $query, string $date): Builder => $query->whereDate('transaction_date', '>=', $date))
-            ->when($dates['date_to'], fn (Builder $query, string $date): Builder => $query->whereDate('transaction_date', '<=', $date))
-            ->when(! $canViewAllProjectReports, fn (Builder $query): Builder => $this->categoryScopeService
+            ->tap(fn (Builder $query): Builder => $this->categoryScopeService
                 ->includingArchived()->applyToTransactions($query, $actor, FinanceContext::project($project)))
+            ->when($intervals !== null, fn (Builder $query): Builder => $query->where(function (Builder $query) use ($intervals): void {
+                $query->whereHas('transactionDateAnchor', function (Builder $anchor) use ($intervals): void {
+                    \App\Services\Scopes\ScopeDateRange::applyIntervals($anchor, 'instant_utc', $intervals);
+                })->orWhereDoesntHave('transactionDateAnchor');
+            }))
             ->with([
                 'project',
                 'account',
                 'subCategory.category',
+                'transactionDateAnchor',
                 'categoryOverrides' => fn ($query) => $query
                     ->where('target_scope_id', $organization->id)
                     ->with('targetSubCategory.category'),
@@ -180,29 +226,134 @@ final class RollUpReportService
             )->pluck('id')->all()
             : [];
 
-        return $transactions->map(fn (Transaction $transaction): array => [
-            ...$this->resolveTransaction($transaction, $organization),
-            '_can_view_detail' => in_array($transaction->id, $visibleIds, true),
-        ]);
+        return $transactions->map(function (Transaction $transaction) use ($organization, $project, $visibleIds, $dates): ?array {
+            $date = $this->projectedOrganizationDate($transaction, $project, $organization);
+            if (($dates['date_from'] && $date < $dates['date_from']) || ($dates['date_to'] && $date > $dates['date_to'])) {
+                return null;
+            }
+            return [
+                ...$this->resolveTransaction($transaction, $organization, $date),
+                'source_project' => ['id' => $project->id, 'name' => $project->name, 'code' => $project->code],
+                '_can_view_detail' => in_array($transaction->id, $visibleIds, true),
+            ];
+        })->filter()->values();
+    }
+
+    private function projectedOrganizationDate(Transaction $transaction, Project $project, FinanceScope $organization): string
+    {
+        try {
+            if (! is_string($organization->business_timezone)
+                || ! in_array($organization->business_timezone, \DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC), true)) {
+                throw new \InvalidArgumentException('Unknown organization timezone.');
+            }
+            $anchor = $transaction->transactionDateAnchor;
+            if ($anchor) {
+                abort_unless((int) $anchor->scope_id === (int) $transaction->finance_scope_id, 409);
+                $instant = CarbonImmutable::parse($anchor->instant_utc, 'UTC');
+            } else {
+                $date = $transaction->transaction_date?->toDateString();
+                $source = $project->financeScope;
+                if (! $date || ! $source || ! app(\App\Services\Scopes\BusinessTimezone::class)->hasVerifiedLegacySource($source)) {
+                    throw new \InvalidArgumentException('Missing anchor or source timezone.');
+                }
+                $instant = CarbonImmutable::instance(\App\Services\Scopes\LocalDateAnchor::fromDate(
+                    $date, $source->business_timezone,
+                )->utc());
+            }
+            return $instant->setTimezone($organization->business_timezone)->toDateString();
+        } catch (\InvalidArgumentException) {
+            abort(409, __('lang.business_timezone_unknown'));
+        }
     }
 
     /**
      * @return Collection<int, Project>
      */
-    private function reportableChildProjects(FinanceScope $organization, User $actor, bool $canViewAll): Collection
+    private function reportableChildProjects(FinanceScope $organization, User $actor): Collection
     {
         $query = Project::query()
             ->whereHas('financeScope', fn (Builder $scope): Builder => $scope
                 ->where('parent_scope_id', $organization->id))
             ->orderBy('name');
 
-        if ($canViewAll) {
-            return $query->get();
-        }
-
         return $query
             ->whereIn('id', $this->projectIdsWithPermission($organization, $actor, 'reports.categories.view'))
             ->get();
+    }
+
+    /** @param Collection<int, array<string, mixed>> $transactions */
+    private function revalidateProjectTransactions(FinanceScope $organization, User $actor, Collection $transactions): Collection
+    {
+        $projectRows = $transactions->whereNotNull('source_project');
+        if ($projectRows->isEmpty()) {
+            return $transactions;
+        }
+
+        $authorizedDetails = DB::transaction(function () use ($organization, $actor, $projectRows): array {
+            $details = [];
+            $permissionLock = app(ScopedPermissionReadLock::class);
+
+            foreach ($this->reportableChildProjects($organization, $actor) as $project) {
+                $ids = $projectRows->where('source_project.id', $project->id)->pluck('id')->all();
+                $scope = $project->financeScope;
+                if ($ids === [] || ! $scope) {
+                    continue;
+                }
+
+                $member = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->exists();
+                if (! $member || ! $permissionLock->allows($actor, $scope, 'reports.categories.view')) {
+                    continue;
+                }
+
+                // MySQL's consistent reads may still see the snapshot from before a
+                // concurrent revocation, even after a locking read sees the new data.
+                // Fail closed if the selection's snapshot differs from locked grants.
+                $snapshotRoleIds = $this->permissions->roleIdsForUserInScope($actor, $scope);
+                $currentRoleIds = DB::table('model_has_roles')
+                    ->where('model_type', $actor->getMorphClass())
+                    ->where('model_id', $actor->id)
+                    ->where('finance_scope_id', $scope->id)
+                    ->orderBy('role_id')->lockForUpdate()->pluck('role_id')
+                    ->map(fn ($id): int => (int) $id)->unique()->values()->all();
+                if ($snapshotRoleIds !== $currentRoleIds) {
+                    continue;
+                }
+
+                $grantQuery = RoleCategoryPermission::query()->whereIn('role_id', $currentRoleIds)->orderBy('id');
+                $columns = ['id', 'role_id', 'category_id', 'sub_category_id'];
+                $currentGrants = (clone $grantQuery)->lockForUpdate()->get($columns)->toArray();
+                $snapshotGrants = (clone $grantQuery)->get($columns)->toArray();
+                if ($currentGrants !== $snapshotGrants) {
+                    continue;
+                }
+                if (! app(CategoryScopeSnapshotLock::class)->matches((int) $scope->id)) {
+                    continue;
+                }
+                $allowedIds = $this->categoryScopeService->includingArchived()->applyToTransactions(
+                    Transaction::query()->forProject($project)->whereIn('id', $ids),
+                    $actor,
+                    FinanceContext::project($project),
+                )->pluck('id');
+                $canViewDetails = $permissionLock->allows($actor, $scope, 'transactions.view');
+                foreach ($allowedIds as $id) {
+                    $details[(int) $id] = $canViewDetails;
+                }
+            }
+
+            return $details;
+        });
+
+        return $transactions
+            ->filter(fn (array $row): bool => $row['source_project'] === null || array_key_exists((int) $row['id'], $authorizedDetails))
+            ->map(function (array $row) use ($authorizedDetails): array {
+                if ($row['source_project'] !== null) {
+                    $row['_can_view_detail'] = $authorizedDetails[(int) $row['id']];
+                }
+
+                return $row;
+            })
+            ->values();
     }
 
     private function canViewOrganizationRollup(User $actor, FinanceScope $organization): bool
@@ -249,7 +400,7 @@ final class RollUpReportService
     /**
      * @return array<string, mixed>
      */
-    private function resolveTransaction(Transaction $transaction, FinanceScope $organization): array
+    private function resolveTransaction(Transaction $transaction, FinanceScope $organization, string $organizationDate): array
     {
         $sourceSubCategory = $transaction->subCategory;
         $override = $transaction->categoryOverrides->first();
@@ -260,11 +411,12 @@ final class RollUpReportService
                 $sourceSubCategory,
                 $override->targetSubCategory,
                 'override',
+                $organizationDate,
             );
         }
 
         $mapping = $sourceSubCategory
-            ? $this->mappingFor($sourceSubCategory, $organization, $transaction)
+            ? $this->mappingFor($sourceSubCategory, $organization, $organizationDate)
             : null;
 
         if ($mapping?->targetSubCategory) {
@@ -273,19 +425,18 @@ final class RollUpReportService
                 $sourceSubCategory,
                 $mapping->targetSubCategory,
                 'mapping',
+                $organizationDate,
             );
         }
 
-        return $this->transactionRow($transaction, $sourceSubCategory, null, 'unmapped');
+        return $this->transactionRow($transaction, $sourceSubCategory, null, 'unmapped', $organizationDate);
     }
 
     private function mappingFor(
         SubCategory $source,
         FinanceScope $organization,
-        Transaction $transaction,
+        string $date,
     ): ?FinanceCategoryMapping {
-        $date = $transaction->transaction_date?->toDateString();
-
         return FinanceCategoryMapping::query()
             ->where('source_sub_category_id', $source->id)
             ->where('target_scope_id', $organization->id)
@@ -317,6 +468,7 @@ final class RollUpReportService
         ?SubCategory $sourceSubCategory,
         ?SubCategory $targetSubCategory,
         string $resolution,
+        ?string $displayDate = null,
     ): array {
         return [
             'id' => $transaction->id,
@@ -324,7 +476,7 @@ final class RollUpReportService
             'type' => $transaction->type,
             'amount' => $this->transactionAmount($transaction),
             'currency' => app(TransactionCurrencyReader::class)->historical($transaction),
-            'transaction_date' => $transaction->transaction_date?->toDateString(),
+            'transaction_date' => $displayDate ?? $transaction->transaction_date?->toDateString(),
             'resolution' => $resolution,
             'target_sub_category_id' => $targetSubCategory?->id,
             'target_category' => $targetSubCategory?->category?->name,

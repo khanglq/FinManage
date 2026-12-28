@@ -15,7 +15,8 @@ const props = defineProps({
     member_count: { type: Number, default: 0 },
     can_manage_members: { type: Boolean, default: false },
     summary: { type: Object, required: true },
-    balance_by_currency: { type: Object, default: () => ({}) },
+    team_currency_status: { type: String, default: null },
+    balance_by_currency: { type: [Object, Array], default: () => ({}) },
     unknown_currency_count: { type: Number, default: 0 },
     unknown_account_currency_count: { type: Number, default: 0 },
     shortcuts: { type: Object, required: true },
@@ -55,6 +56,7 @@ const operationalLinks = computed(() => [
 
         <div data-testid="team-workspace">
             <div v-if="unknown_currency_count || unknown_account_currency_count" class="alert alert-warning" role="status">{{ t('personal_dashboard_currency_incomplete') }}</div>
+            <p v-if="team_currency_status" role="status" class="text-muted" data-testid="team-currency-status">{{ t(team_currency_status === 'unset' ? 'team_currency_unset' : 'currency_unknown') }}</p>
             <div class="row g-3 mb-3">
                 <div class="col-md-6 col-xl-3">
                     <MetricCard :label="t('members', 'Members')" :value="summary.member_count ?? member_count" :icon="Users" :money="false" tone="info" />
@@ -82,7 +84,7 @@ const operationalLinks = computed(() => [
                             <dt class="col-sm-3">{{ t('code', 'Code') }}</dt>
                             <dd class="col-sm-9">{{ team.code || '-' }}</dd>
                             <dt class="col-sm-3">{{ t('status', 'Status') }}</dt>
-                            <dd class="col-sm-9"><StatusBadge tone="success">{{ t('status_' + team.status, team.status) }}</StatusBadge></dd>
+                            <dd class="col-sm-9"><StatusBadge :tone="team.status === 'active' ? 'success' : 'neutral'">{{ t('status_' + team.status, team.status) }}</StatusBadge></dd>
                             <dt class="col-sm-3">{{ t('description', 'Description') }}</dt>
                             <dd class="col-sm-9 mb-0">{{ team.description || '-' }}</dd>
                         </dl>

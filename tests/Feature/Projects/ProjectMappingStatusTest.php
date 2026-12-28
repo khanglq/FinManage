@@ -36,6 +36,7 @@ class ProjectMappingStatusTest extends TestCase
         $orphanLeaf = SubCategory::create(['finance_scope_id' => $project->finance_scope_id, 'project_id' => $project->id, 'category_id' => $category->id, 'parent_id' => $parent->id, 'path' => '/'.$parent->id.'/999/', 'name' => 'Inactive ancestor leaf', 'is_active' => true]);
         foreach ([$mapped, $future, $orphanLeaf] as $leaf) RoleCategoryPermission::create(['role_id' => $role->id, 'sub_category_id' => $leaf->id]);
         $org = $project->financeScope->parent;
+        $org->forceFill(['business_timezone' => 'Asia/Ho_Chi_Minh'])->save();
         $targetCategory = Category::create(['finance_scope_id' => $org->id, 'name' => 'Private organization category', 'type' => 'expense', 'is_active' => true]);
         $target = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $targetCategory->id, 'name' => 'Private target', 'is_active' => true]);
         foreach ([[$mapped, now()->subDay()->toDateString()], [$future, now()->addDay()->toDateString()], [$hidden, null]] as [$leaf, $start]) {
@@ -48,6 +49,9 @@ class ProjectMappingStatusTest extends TestCase
             ->where('rows.0.name', 'Current')->where('rows.0.mapped', true)
             ->where('rows.1.name', 'Future')->where('rows.1.mapped', false)
             ->missing('rows.0.target')->where('mapped_count', 1));
+        $org->forceFill(['business_timezone' => null])->save();
+        $this->get($url)->assertStatus(409);
+        $org->forceFill(['business_timezone' => 'Asia/Ho_Chi_Minh'])->save();
         $role->revokePermissionTo('reports.categories.view');
         $this->get($url)->assertForbidden();
     }

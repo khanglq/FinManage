@@ -8,6 +8,7 @@ use App\Enums\TransactionType;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Personal\Concerns\ResolvesPersonalFinanceScope;
 use App\Models\Account;
+use App\Models\FinanceScope;
 use App\Models\SubCategory;
 use App\Models\Transaction;
 use App\Rules\ReceiptValidationRules;
@@ -39,13 +40,49 @@ class PersonalTransactionController extends Controller
 
     public function index(Request $request): Response
     {
-        $scope = $this->personalScope($request);
+        return $this->personalReadSnapshot($request, fn (FinanceScope $scope): Response => $this->listing($request, $scope));
+    }
+
+    public function dateResolution(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'],
+            'time' => ['required', 'date_format:H:i:s'], 'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        return $this->personalWriteFence($request, function () use ($data, $request) {
+            $scope = FinanceScope::query()->findOrFail($this->personalScope($request)->id);
+            try {
+                $zone = (string) $scope->business_timezone;
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, checkSettingsVersion: true);
+    }
+
+    private function listing(Request $request, FinanceScope $scope): Response
+    {
         $filters = $request->only(['date_from', 'date_to', 'type', 'account_id', 'sub_category_id', 'search']);
+        if ($request->query('report_view') === '1') {
+            $filters = array_merge($filters, $request->validate([
+                'report_view' => ['required', Rule::in(['1'])],
+                'report_currency' => ['required', 'regex:/^[A-Z]{3}$/'],
+                'report_direction' => ['nullable', Rule::in(['income', 'expense'])],
+                'report_uncategorized' => ['nullable', Rule::in(['1'])],
+                'date_from' => ['nullable', 'date_format:Y-m-d'],
+                'date_to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:date_from'],
+            ]));
+        }
         $query = Transaction::query()
             ->forFinanceScope($scope)
             ->withTrashed()
             ->with(['account', 'subCategory.category'])
-            ->latest('transaction_date');
+            ->orderByEffectiveDate('desc')->latest('id');
 
         $this->applyFilters($query, $filters);
 
@@ -76,8 +113,9 @@ class PersonalTransactionController extends Controller
         $scope = $this->personalScope($request);
         $data = $this->validatedData($request, $scope->id);
         $type = TransactionType::from($data['type']);
+        if ($type->isUpcoming()) $data['transaction_date'] = null;
 
-        DB::transaction(function () use ($data, $request, $scope, $type): void {
+        $this->personalWriteFence($request, function () use ($data, $request, $scope, $type): void {
             $transaction = Transaction::recordForCurrency($data['expected_account_currency'], [
                 ...Arr::only($data, [
                     'account_id',
@@ -94,10 +132,10 @@ class PersonalTransactionController extends Controller
                 'finance_scope_id' => $scope->id,
                 'project_id' => null,
                 'status' => $type->isUpcoming() ? 'upcoming' : 'settled',
-            ]);
+            ], $data['date_resolutions'] ?? []);
 
             $this->receiptService->store($transaction, $data['receipt'] ?? null);
-        });
+        }, checkSettingsVersion: true);
 
         return back()->with('success', __('lang.transaction_created'));
     }
@@ -106,13 +144,14 @@ class PersonalTransactionController extends Controller
     {
         $scope = $this->personalScope($request);
         $transaction = $this->personalTransaction($request, $transaction);
-        DB::transaction(function () use ($transaction, $request, $scope): void {
+        $this->personalWriteFence($request, function () use ($transaction, $request, $scope): void {
             $transaction = $this->lockPersonalTransaction((int) $scope->id, (int) $transaction->id);
             $data = $this->validatedData($request, (int) $scope->id, $transaction);
             $this->assertOperationTransactionUpdateAllowed($transaction, $data);
             $type = TransactionType::from($data['type']);
             app(TransactionStateGuard::class)->assertOrdinaryEdit($transaction, $type);
-            $transaction->update([
+            if ($type->isUpcoming()) $data['transaction_date'] = null;
+            $transaction->chooseDateResolutions($data['date_resolutions'] ?? [])->update([
                 ...Arr::only($data, [
                     'account_id',
                     'sub_category_id',
@@ -129,7 +168,7 @@ class PersonalTransactionController extends Controller
             ]);
 
             $this->receiptService->store($transaction->refresh(), $data['receipt'] ?? null);
-        });
+        }, checkSettingsVersion: true);
 
         return back()->with('success', __('lang.transaction_updated'));
     }
@@ -138,7 +177,7 @@ class PersonalTransactionController extends Controller
     {
         $scope = $this->personalScope($request);
         $transaction = $this->personalTransaction($request, $transaction);
-        DB::transaction(function () use ($transaction, $scope): void {
+        $this->personalWriteFence($request, function () use ($transaction, $scope): void {
             $transaction = $this->lockPersonalTransaction((int) $scope->id, (int) $transaction->id);
             app(OperationLegGuard::class)->assertOrdinaryTransaction($transaction);
             app(TransactionStateGuard::class)->assertOrdinaryVoid($transaction);
@@ -152,9 +191,16 @@ class PersonalTransactionController extends Controller
     {
         $transaction = $this->personalTransaction($request, $transaction);
         $data = $request->validate(['account_id' => ['sometimes', 'required', 'integer', 'min:1'],
-            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d', 'before_or_equal:today']]);
+            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
+            'date_resolutions' => ['sometimes', 'array:payment_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
         $accounts = Account::query()->forFinanceScope($transaction->finance_scope_id);
-        app(SettleScheduledTransaction::class)->handle($transaction, $accounts, $data['account_id'] ?? null, $data['payment_date'] ?? null);
+        $this->personalWriteFence($request, fn () => app(SettleScheduledTransaction::class)->handle(
+            $transaction, $accounts, $data['account_id'] ?? null, $data['payment_date'] ?? null,
+            $request->input('scope_settings_version'), true, $data['date_resolutions'] ?? [],
+        ));
 
         return back()->with('success', __('lang.transaction_paid'));
     }
@@ -178,7 +224,8 @@ class PersonalTransactionController extends Controller
         Transaction $transaction,
         TransactionReceiptService $receiptService,
     ): RedirectResponse {
-        $receiptService->delete($this->personalTransaction($request, $transaction));
+        $transaction = $this->personalTransaction($request, $transaction);
+        $this->personalWriteFence($request, fn () => $receiptService->delete($transaction));
 
         return back()->with('success', __('lang.receipt_deleted'));
     }
@@ -188,6 +235,19 @@ class PersonalTransactionController extends Controller
      */
     private function applyFilters($query, array $filters): void
     {
+        if (($filters['report_view'] ?? null) === '1') {
+            $query->whereNull('transactions.deleted_at')
+                ->where(function ($q): void {
+                    $q->where(fn ($actual) => $actual->where('status', 'settled')->whereIn('type', ['income', 'expense']))
+                        ->orWhere(fn ($planned) => $planned->whereIn('status', ['pending', 'upcoming'])
+                            ->whereIn('type', ['upcoming_income', 'upcoming_expense']));
+                })
+                ->whereRaw('UPPER(TRIM(currency_snapshot)) = ?', [$filters['report_currency']]);
+            if (! empty($filters['report_direction'])) {
+                $query->whereIn('type', [$filters['report_direction'], 'upcoming_'.$filters['report_direction']]);
+            }
+            if (($filters['report_uncategorized'] ?? null) === '1') $query->whereNull('sub_category_id');
+        }
         foreach (['type', 'account_id', 'sub_category_id'] as $filter) {
             if (! empty($filters[$filter])) {
                 $query->where($filter, $filters[$filter]);
@@ -195,11 +255,11 @@ class PersonalTransactionController extends Controller
         }
 
         if (! empty($filters['date_from'])) {
-            $query->whereDate('transaction_date', '>=', $filters['date_from']);
+            $query->whereEffectiveDate('>=', $filters['date_from']);
         }
 
         if (! empty($filters['date_to'])) {
-            $query->whereDate('transaction_date', '<=', $filters['date_to']);
+            $query->whereEffectiveDate('<=', $filters['date_to']);
         }
 
         if (! empty($filters['search'])) {
@@ -243,7 +303,7 @@ class PersonalTransactionController extends Controller
             }
         }
         if ($totals === [] && $unknown === 0) {
-            $totals[(string) config('finmanage.currency', 'VND')] = $empty();
+            $totals[(string) (($filters['report_view'] ?? null) === '1' ? $filters['report_currency'] : config('finmanage.currency', 'VND'))] = $empty();
         }
         ksort($totals);
         $summaries = [];
@@ -302,8 +362,12 @@ class PersonalTransactionController extends Controller
             'type' => ['required', Rule::in(['income', 'expense', 'upcoming_income', 'upcoming_expense'])],
             'name' => ['required', 'string', 'max:255'],
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'],
-            'transaction_date' => ['required', 'date'],
-            'due_date' => ['nullable', 'date'],
+            'transaction_date' => [Rule::requiredIf(! in_array($request->input('type'), ['upcoming_income', 'upcoming_expense'], true)), 'nullable', 'date'],
+            'due_date' => [Rule::requiredIf(in_array($request->input('type'), ['upcoming_income', 'upcoming_expense'], true)), 'nullable', 'date'],
+            'date_resolutions' => ['sometimes', 'array:transaction_date,due_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
             'reference' => ['nullable', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
             'receipt' => ReceiptValidationRules::rules(),
@@ -351,5 +415,24 @@ class PersonalTransactionController extends Controller
         }
 
         return Transaction::query()->where('finance_scope_id', $scopeId)->lockForUpdate()->findOrFail($transactionId);
+    }
+
+    private function personalWriteFence(Request $request, callable $write, bool $checkSettingsVersion = false): mixed
+    {
+        $scopeId = (int) $this->personalScope($request)->id;
+
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run(
+            [$scopeId], function () use ($request, $write, $scopeId, $checkSettingsVersion) {
+                if ($checkSettingsVersion) {
+                    app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)
+                        ->assertCurrent($scopeId, $request->input('scope_settings_version'));
+                }
+
+                return $write();
+            },
+            didWrite: fn (): bool => false, // Transaction model versions actual writes.
+            authorizeBeforeConflict: fn () => abort_unless(FinanceScope::query()->whereKey($scopeId)
+                ->where('owner_user_id', $request->user()->id)->lockForUpdate()->first(), 404),
+        );
     }
 }

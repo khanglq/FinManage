@@ -1,7 +1,7 @@
 <script setup>
 import { useQuickCreate } from '../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
-import { router, useForm } from '@inertiajs/vue3';
+import { router, useForm, usePage } from '@inertiajs/vue3';
 import { Pencil, Plus, Trash2 } from '@lucide/vue';
 import AuthenticatedLayout from '../../Layouts/AuthenticatedLayout.vue';
 import MoneyText from '../../Components/MoneyText.vue';
@@ -15,6 +15,7 @@ import { useI18nText } from '../../i18n';
 
 const props = defineProps({ accounts: { type: Array, default: () => [] } });
 const { t } = useI18nText();
+const page = usePage();
 const editingId = ref(null);
 const showFormModal = ref(false);
 const pendingConfirmation = ref(null);
@@ -23,7 +24,7 @@ const form = useForm({
     account_number: '',
     opening_balance: '0.000',
     type: 'cash',
-    currency: 'VND',
+    currency: page.props.activeScope?.currency || '',
     description: '',
     is_active: true,
 });
@@ -38,7 +39,7 @@ function resetForm() {
     form.reset();
     form.opening_balance = '0.000';
     form.type = 'cash';
-    form.currency = 'VND';
+    form.currency = page.props.activeScope?.currency || '';
     form.is_active = true;
     form.clearErrors();
 }
@@ -54,7 +55,7 @@ function edit(account) {
     form.account_number = account.account_number || '';
     form.opening_balance = account.opening_balance || '0.000';
     form.type = account.type || 'cash';
-    form.currency = account.currency || 'VND';
+    form.currency = account.currency || '';
     form.description = account.description || '';
     form.is_active = account.is_active;
     showFormModal.value = true;
@@ -154,7 +155,7 @@ useQuickCreate('create', ['1'], () => openCreate());
             </FormField>
             <div class="row g-3">
                 <div class="col-md-6">
-                    <FormField id="personal-opening-balance" :label="t('opening_balance', 'Số dư đầu kỳ')" :error="form.errors.opening_balance" required>
+                    <FormField id="personal-opening-balance" :label="`${t('opening_balance', 'Số dư đầu kỳ')} (${form.currency || '—'})`" :error="form.errors.opening_balance" required>
                         <input id="personal-opening-balance" v-model="form.opening_balance" class="form-control" type="number" step="0.001" data-testid="personal-account-opening-balance">
                     </FormField>
                 </div>
@@ -164,9 +165,7 @@ useQuickCreate('create', ['1'], () => openCreate());
                     </FormField>
                 </div>
             </div>
-            <FormField id="personal-account-currency" :label="t('currency', 'Tiền tệ')" :error="form.errors.currency">
-                <input id="personal-account-currency" v-model="form.currency" class="form-control text-uppercase" maxlength="3" placeholder="VND" data-testid="personal-account-currency">
-            </FormField>
+            <p v-if="form.errors.currency" class="text-danger mb-0" role="alert">{{ form.errors.currency }}</p>
             <FormField id="personal-account-description" :label="t('description', 'Mô tả')" :error="form.errors.description">
                 <textarea id="personal-account-description" v-model="form.description" class="form-control" rows="2" />
             </FormField>

@@ -8,6 +8,7 @@ use App\Models\FinanceScopeInvitation;
 use App\Models\Setting;
 use App\Models\User;
 use App\Services\ApplicationSettings;
+use App\Services\Finance\CurrencyCatalog;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cookie;
@@ -28,9 +29,14 @@ class SettingController extends Controller
             ->orderBy('key')
             ->get();
 
+        $global = $settings->whereNull('user_id')->keyBy('key');
+        $catalog = $global->get('currency_catalog');
+
         return Inertia::render('Settings/Index', [
             'settings' => $settings,
-            'application' => $applicationSettings->get(),
+            'application' => $applicationSettings->withDefaults($global->get('application')?->value ?? []),
+            'currencyCatalog' => $catalog?->value ?? [],
+            'catalogVersion' => (int) $catalog?->version,
             'profile' => $request->user()->only(['id', 'name', 'email', 'phone', 'status']),
             'canManageUsers' => $request->user()->can('settings.users.manage'),
             'canManageRoles' => $request->user()->can('settings.roles.manage'),
@@ -62,38 +68,35 @@ class SettingController extends Controller
         ]);
     }
 
-    public function updateApplication(Request $request, ApplicationSettings $applicationSettings): RedirectResponse
+    public function updateApplication(Request $request, CurrencyCatalog $catalog): RedirectResponse
     {
         $data = $request->validate([
             'company' => ['required', 'string', 'max:255'],
             'currency' => ['required', 'string', 'size:3'],
+            'catalog_version' => ['required', 'integer', 'min:1'],
+            'currency_enabled' => ['sometimes', 'array:VND,USD', 'size:2'],
+            'currency_enabled.*' => ['required', 'boolean'],
             'amount_decimals' => ['sometimes', 'integer', 'between:0,3'],
             'date_format' => ['required', 'string', 'max:32'],
             'language' => ['required', 'string', 'max:10'],
             'logo' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
         ]);
 
-        $current = Setting::query()
-            ->whereNull('user_id')
-            ->where('key', 'application')
-            ->first()
-            ?->value ?? [];
-        $current = $applicationSettings->withDefaults($current);
-
-        if ($request->hasFile('logo')) {
+        $storeLogo = $request->hasFile('logo') ? function () use ($request): string {
             $logo = $request->file('logo');
             $directory = public_path('upload');
             File::ensureDirectoryExists($directory);
             $fileName = 'logo_'.now()->timestamp.'_'.Str::lower(Str::random(8)).'.'.$logo->getClientOriginalExtension();
             $logo->move($directory, $fileName);
-            $data['logo'] = $fileName;
-        } elseif (isset($current['logo'])) {
-            $data['logo'] = $current['logo'];
-        }
 
-        Setting::updateOrCreate(
-            ['user_id' => null, 'key' => 'application'],
-            ['value' => $data + ['amount_decimals' => 3]],
+            return $fileName;
+        } : null;
+
+        $catalog->save(
+            (int) $data['catalog_version'],
+            array_diff_key($data, array_flip(['logo', 'catalog_version', 'currency_enabled'])),
+            $data['currency_enabled'] ?? null,
+            $storeLogo,
         );
 
         $request->session()->put('language', $data['language']);

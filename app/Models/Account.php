@@ -36,12 +36,36 @@ class Account extends Model
 
     public function save(array $options = [])
     {
-        if (! $this->exists || ! $this->isDirty(['currency', 'opening_balance'])) {
-            return parent::save($options);
+        $scopeIds = [(int) $this->finance_scope_id];
+        if ($this->exists && $this->isDirty('finance_scope_id')) {
+            $scopeIds[] = (int) $this->getRawOriginal('finance_scope_id');
         }
-
-        return $this->getConnection()->transaction(function () use ($options) {
-            $current = static::lockForMoneyWrite($this->getConnection(), $this->getKey());
+        $wrote = false;
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run($scopeIds, function () use ($options, &$wrote) {
+            if (! $this->exists || $this->isDirty(['currency', 'opening_balance', 'finance_scope_id'])) {
+                $scopeCurrency = $this->getConnection()->table('finance_scopes')
+                    ->where('id', $this->finance_scope_id)->lockForUpdate()->value('currency_code');
+                if ($scopeCurrency === null) {
+                    throw ValidationException::withMessages(['currency' => __('lang.scope_currency_unreconciled')]);
+                }
+                $original = $this->exists ? $this->getRawOriginal('currency') : null;
+                $requested = strtoupper(trim((string) $this->currency));
+                if ($scopeCurrency !== null && (($requested !== '' && $requested !== $scopeCurrency)
+                    || ($this->exists && $original !== $scopeCurrency))) {
+                    throw ValidationException::withMessages(['currency' => __('lang.account_scope_currency_mismatch')]);
+                }
+                if ($this->exists && $requested !== '' && $requested !== $original) {
+                    throw ValidationException::withMessages(['currency' => __('lang.account_currency_locked')]);
+                }
+                $this->currency = $scopeCurrency ?? $original ?? ($requested ?: null);
+                if (! $this->currency) {
+                    throw ValidationException::withMessages(['currency' => __('lang.currency_unknown')]);
+                }
+            }
+            $before = $this->getRawOriginal();
+            $wasNew = ! $this->exists;
+            $current = $this->exists && $this->isDirty(['currency', 'opening_balance'])
+                ? static::lockForMoneyWrite($this->getConnection(), $this->getKey()) : null;
             if ($current && $this->isDirty('currency') && strtoupper((string) $current->currency) !== strtoupper((string) $this->currency)
                 && ($current->currency_locked_at || ! BigDecimal::of($current->opening_balance ?? '0')->isZero()
                     || $current->transactions()->withTrashed()->exists())) {
@@ -51,8 +75,20 @@ class Account extends Model
                 app(MoneyAmountPrecision::class)->assertAllowed($this->opening_balance, $current->currency, 'opening_balance');
             }
 
-            return parent::save($options);
-        });
+            $saved = parent::save($options);
+            $wrote = $saved && ($wasNew || $before !== $this->getRawOriginal());
+
+            return $saved;
+        }, $this->getConnection(), didWrite: function () use (&$wrote): bool { return $wrote; });
+    }
+
+    public function delete()
+    {
+        if (! $this->exists) {
+            return parent::delete();
+        }
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $this->finance_scope_id],
+            fn () => parent::delete(), $this->getConnection());
     }
 
     protected static function booted(): void

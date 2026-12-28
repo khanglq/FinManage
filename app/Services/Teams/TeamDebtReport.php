@@ -21,12 +21,12 @@ use Illuminate\Validation\ValidationException;
 final class TeamDebtReport
 {
     /** @return array{summary: ?array, unavailable: bool} */
-    public function forUser(FinanceScope $team, User $user): array
+    public function forUser(FinanceScope $team, User $user, bool $includeRows = false): array
     {
-        return DB::transaction(fn (): array => $this->calculateForUser($team, $user));
+        return DB::transaction(fn (): array => $this->calculateForUser($team, $user, $includeRows));
     }
 
-    private function calculateForUser(FinanceScope $team, User $user): array
+    private function calculateForUser(FinanceScope $team, User $user, bool $includeRows): array
     {
         if (! $user->can('teams.settlements.view')) {
             return ['summary' => null, 'unavailable' => false];
@@ -35,7 +35,7 @@ final class TeamDebtReport
         $visible = app(CategoryScopeService::class)->includingArchived()
             ->applyToTransactions(Transaction::query(), $user, FinanceContext::team($team))->select('id');
         $query = TeamMemberSettlement::query()->where('finance_scope_id', $team->id)
-            ->with(['batch', 'splits.transaction', 'payments.teamTransaction', 'payments.operation.transactionLinks',
+            ->with(['batch', 'member:id,name', 'splits.transaction', 'payments.teamTransaction', 'payments.operation.transactionLinks',
                 'payments.personalTransaction.financeScope' => fn ($scope) => $scope->withTrashed()]);
 
         if (! $user->can('teams.settlements.manage') && ! $user->can('teams.settlements.confirm')) {
@@ -64,6 +64,7 @@ final class TeamDebtReport
             ->get(['team_member_settlement_id', 'amount'])->groupBy('team_member_settlement_id');
         $due = BigDecimal::zero();
         $paid = BigDecimal::zero();
+        $rows = [];
 
         foreach ($settlements as $settlement) {
             if ((int) $settlement->batch?->finance_scope_id !== (int) $team->id
@@ -106,11 +107,27 @@ final class TeamDebtReport
                     || $personalTransaction->type !== 'expense' || $personalTransaction->status !== 'settled') {
                     return ['summary' => null, 'unavailable' => true];
                 }
-                foreach ([$teamTransaction, $personalTransaction] as $transaction) {
-                    if (! $transaction || strtoupper(trim((string) $transaction->currency_snapshot)) !== $currency
-                        || BigDecimal::of($transaction->amount)->compareTo($payment->amount) !== 0) {
-                        return ['summary' => null, 'unavailable' => true];
-                    }
+                if (strtoupper(trim((string) $teamTransaction->currency_snapshot)) !== $currency
+                    || ! BigDecimal::of($teamTransaction->amount)->isEqualTo($payment->amount)
+                    || strtoupper(trim((string) $personalTransaction->currency_snapshot)) !== $personalScope->currency_code) {
+                    return ['summary' => null, 'unavailable' => true];
+                }
+                $publishedBasis = DB::table('team_settlement_currency_bases as basis')
+                    ->join('migration_runs as run', 'run.id', '=', 'basis.migration_run_id')
+                    ->where('basis.settlement_id', $settlement->id)->where('run.status', 'published')->exists();
+                $legacyEqual = ! $publishedBasis && BigDecimal::of($payment->amount)->isPositive()
+                    && $personalScope->currency_code === $currency
+                    && BigDecimal::of($personalTransaction->amount)->isEqualTo($payment->amount);
+                $paymentEvidence = ['id' => (int) $payment->id, 'settlement_id' => (int) $settlement->id,
+                    'member_user_id' => (int) $payment->member_user_id, 'status' => $payment->status, 'amount' => $payment->amount];
+                $teamLeg = ['transaction_id' => (int) $teamTransaction->id, 'finance_scope_id' => (int) $team->id,
+                    'currency_snapshot' => $teamTransaction->currency_snapshot, 'amount' => $teamTransaction->amount];
+                $personalLeg = ['transaction_id' => (int) $personalTransaction->id,
+                    'finance_scope_id' => (int) $personalScope->id, 'scope_currency' => $personalScope->currency_code,
+                    'currency_snapshot' => $personalTransaction->currency_snapshot, 'amount' => $personalTransaction->amount];
+                if (! $legacyEqual && ! app(\App\Services\Scopes\ConvertedSettlementPaymentProof::class)
+                    ->valid($paymentEvidence, $teamLeg, $personalLeg, (int) $team->id, $currency, current: true)) {
+                    return ['summary' => null, 'unavailable' => true];
                 }
                 $confirmed = $confirmed->plus($payment->amount);
             }
@@ -123,9 +140,19 @@ final class TeamDebtReport
             }
             $due = $due->plus($effectiveDue);
             $paid = $paid->plus($confirmed);
+            if ($includeRows) {
+                $rows[] = ['id' => $settlement->id, 'member' => $settlement->member?->name,
+                    'period_start' => $settlement->batch->period_start?->toDateString(),
+                    'period_end' => $settlement->batch->period_end?->toDateString(),
+                    'status' => $settlement->status, 'currency' => $currency,
+                    'due' => (string) $effectiveDue->toScale(3), 'paid' => (string) $confirmed->toScale(3),
+                    'remaining' => (string) $effectiveDue->minus($confirmed)->toScale(3)];
+            }
         }
 
-        return ['summary' => ['currency' => $currency, 'due' => (string) $due->toScale(3),
+        $result = ['summary' => ['currency' => $currency, 'due' => (string) $due->toScale(3),
             'paid' => (string) $paid->toScale(3), 'remaining' => (string) $due->minus($paid)->toScale(3)], 'unavailable' => false];
+        if ($includeRows) $result['rows'] = $rows;
+        return $result;
     }
 }

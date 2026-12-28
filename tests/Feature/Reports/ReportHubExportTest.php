@@ -17,6 +17,54 @@ class ReportHubExportTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_transaction_report_and_csv_agree_after_both_timezone_changes(): void
+    {
+        [$user, $account, $incomeSub] = $this->reportDependencies();
+        $scope = app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->getOrCreate();
+        $scope->update(['business_timezone' => 'Asia/Ho_Chi_Minh', 'owner_user_id' => $user->id]);
+        $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $scope->id, 'created_by_user_id' => $user->id,
+            'account_id' => $account->id, 'sub_category_id' => $incomeSub->id, 'type' => 'income',
+            'status' => 'settled', 'name' => 'Timezone CSV boundary', 'amount' => '123', 'transaction_date' => '2026-12-17']);
+        $registry = app(\App\Services\Scopes\TimezoneChangePreviewRegistry::class);
+        $apply = app(\App\Services\Scopes\TimezoneChangeApplyOrganization::class);
+
+        foreach (['America/Los_Angeles' => '2026-12-16', 'Asia/Ho_Chi_Minh' => '2026-12-17'] as $zone => $date) {
+            $preview = $registry->create($scope->fresh(), $user, $zone);
+            $apply->confirm($preview['preview_id'], $user, (string) \Illuminate\Support\Str::uuid());
+            $query = '?date_from='.$date.'&date_to='.$date;
+            $this->actingAs($user)->get('/organizations/default-organization/reports/transactions'.$query)->assertOk()
+                ->assertInertia(fn (AssertableInertia $page) => $page->has('items.data', 1)
+                    ->where('items.data.0.id', $transaction->id)->where('items.data.0.name', 'Timezone CSV boundary')
+                    ->where('summary_by_currency.VND.income_total', '123.000'));
+            $csv = $this->get('/organizations/default-organization/reports/export/transactions'.$query)->assertOk()->streamedContent();
+            $this->assertStringContainsString('Timezone CSV boundary', $csv);
+            $this->assertStringContainsString($date, $csv);
+            $this->assertStringContainsString('123.000,VND,settled', $csv);
+            $this->assertSame($date, $transaction->fresh()->transaction_date->toDateString());
+        }
+    }
+
+    public function test_report_pages_and_exports_default_to_the_organization_local_year(): void
+    {
+        \Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::parse('2026-12-31 17:30:00', 'UTC'));
+        try {
+            [$user, $account, $incomeSub] = $this->reportDependencies();
+            $scope = app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->getOrCreate();
+            $scope->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $scope->id, 'created_by_user_id' => $user->id,
+                'account_id' => $account->id, 'sub_category_id' => $incomeSub->id, 'type' => 'income',
+                'status' => 'settled', 'name' => 'New local year', 'amount' => '123', 'transaction_date' => '2027-01-01']);
+            foreach (['monthly', 'income-vs-expense'] as $report) {
+                $this->actingAs($user)->get('/organizations/default-organization/reports/'.$report)->assertOk()
+                    ->assertInertia(fn (AssertableInertia $page) => $page->where('year', 2027));
+                $csv = $this->get('/organizations/default-organization/reports/export/'.$report)->assertOk()->streamedContent();
+                $this->assertStringContainsString('123.000', $csv);
+            }
+        } finally {
+            \Carbon\CarbonImmutable::setTestNow();
+        }
+    }
+
     public function test_report_hub_only_offers_rollup_with_its_explicit_permission(): void
     {
         $this->seed(PermissionSeeder::class);
@@ -122,10 +170,9 @@ class ReportHubExportTest extends TestCase
 
     public function test_filtered_export_includes_only_matching_history_with_its_currency_and_status(): void
     {
-        [$user, $account, $leaf] = $this->reportDependencies();
-        $account->update(['currency' => 'USD']);
+        [$user, $account, $leaf] = $this->reportDependencies('USD');
         foreach (['Pay July', 'Other July'] as $name) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
                 'sub_category_id' => $leaf->id, 'type' => 'income', 'status' => 'settled',
                 'name' => $name, 'amount' => '12.25', 'transaction_date' => '2026-07-01']);
         }
@@ -141,7 +188,7 @@ class ReportHubExportTest extends TestCase
     public function test_missing_snapshot_does_not_inherit_account_currency_in_reports(): void
     {
         [$user, $account, $incomeSub] = $this->reportDependencies();
-        $entry = Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+        $entry = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
             'sub_category_id' => $incomeSub->id, 'type' => 'income', 'status' => 'settled',
             'name' => 'Legacy', 'amount' => '12', 'transaction_date' => '2026-07-01']);
         Transaction::whereKey($entry->id)->update(['currency_snapshot' => null]);
@@ -157,9 +204,10 @@ class ReportHubExportTest extends TestCase
     public function test_currency_filter_applies_to_report_and_export_from_historical_snapshot(): void
     {
         [$user, $vnd, $leaf] = $this->reportDependencies();
-        $usd = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'USD wallet', 'opening_balance' => '0', 'currency' => 'USD']);
+        $vnd->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'USD wallet', 'opening_balance' => '0', 'currency' => 'USD']);
         foreach ([[$vnd, 'VND row'], [$usd, 'USD row']] as [$account, $name]) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
                 'sub_category_id' => $leaf->id, 'type' => 'income', 'status' => 'settled',
                 'name' => $name, 'amount' => '12', 'transaction_date' => '2026-07-01']);
         }
@@ -181,7 +229,7 @@ class ReportHubExportTest extends TestCase
             ['type' => 'sub_category', 'id' => $expense->id],
         ]);
         foreach ([[$income, 'income', '900'], [$expense, 'expense', '100']] as [$leaf, $type, $amount]) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
                 'sub_category_id' => $leaf->id, 'type' => $type, 'status' => 'settled',
                 'name' => 'Movement', 'amount' => $amount, 'transaction_date' => '2026-07-01']);
         }
@@ -199,7 +247,7 @@ class ReportHubExportTest extends TestCase
         [$user, $account, $income, $expense] = $this->reportDependencies();
         $account->update(['opening_balance' => '1000000']);
         foreach ([[$expense, 'expense', '100000', '2026-06-30'], [$expense, 'expense', '400000', '2026-07-31']] as [$leaf, $type, $amount, $date]) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
                 'sub_category_id' => $leaf->id, 'type' => $type, 'status' => 'settled',
                 'name' => 'Expense', 'amount' => $amount, 'transaction_date' => $date]);
         }
@@ -224,7 +272,7 @@ class ReportHubExportTest extends TestCase
     public function test_account_report_can_export_csv(): void
     {
         $user = User::factory()->create();
-        Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'opening_balance' => '100.000']);
+        \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'opening_balance' => '100.000']);
         $this->authorizeOrganizationReporter($user);
 
         $response = $this->actingAs($user)->get('/organizations/default-organization/reports/export/accounts');
@@ -238,7 +286,7 @@ class ReportHubExportTest extends TestCase
     {
         [$user, $account, $incomeSub, $expenseSub] = $this->reportDependencies();
 
-        Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
+        \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
             'created_by_user_id' => $user->id,
             'account_id' => $account->id,
             'sub_category_id' => $incomeSub->id,
@@ -248,7 +296,7 @@ class ReportHubExportTest extends TestCase
             'amount' => '1000.000',
             'transaction_date' => '2026-07-10',
         ]);
-        Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
+        \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
             'created_by_user_id' => $user->id,
             'account_id' => $account->id,
             'sub_category_id' => $expenseSub->id,
@@ -271,10 +319,9 @@ class ReportHubExportTest extends TestCase
 
     public function test_monthly_reports_preserve_decimal_precision_for_large_amounts(): void
     {
-        [$user, $account, $incomeSub] = $this->reportDependencies();
-        $account->update(['currency' => 'USD']);
+        [$user, $account, $incomeSub] = $this->reportDependencies('USD');
         for ($i = 0; $i < 61; $i++) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
                 'sub_category_id' => $incomeSub->id, 'type' => 'income', 'status' => 'settled',
                 'name' => 'Large income', 'amount' => '10000000000.01', 'transaction_date' => '2026-07-10']);
         }
@@ -289,9 +336,8 @@ class ReportHubExportTest extends TestCase
 
     public function test_monthly_reports_keep_currency_label_for_a_single_usd_currency(): void
     {
-        [$user, $account, $incomeSub] = $this->reportDependencies();
-        $account->update(['currency' => 'USD']);
-        Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
+        [$user, $account, $incomeSub] = $this->reportDependencies('USD');
+        \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $account->id,
             'sub_category_id' => $incomeSub->id, 'type' => 'income', 'status' => 'settled',
             'name' => 'Income', 'amount' => '10.25', 'transaction_date' => '2026-07-10']);
         foreach (['monthly', 'income-vs-expense'] as $report) {
@@ -307,9 +353,10 @@ class ReportHubExportTest extends TestCase
     {
         [$user, $account, $incomeSub] = $this->reportDependencies();
         $account->update(['currency' => 'VND']);
-        $usd = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'USD wallet', 'currency' => 'USD']);
+        $account->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'USD wallet', 'currency' => 'USD']);
         foreach ([[$account, '100'], [$usd, '10.25']] as [$source, $amount]) {
-            Transaction::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $source->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'account_id' => $source->id,
                 'sub_category_id' => $incomeSub->id, 'type' => 'income', 'status' => 'settled',
                 'name' => 'Income', 'amount' => $amount, 'transaction_date' => '2026-07-10']);
         }
@@ -323,10 +370,12 @@ class ReportHubExportTest extends TestCase
     /**
      * @return array{User, Account, SubCategory, SubCategory}
      */
-    private function reportDependencies(): array
+    private function reportDependencies(string $currency = 'VND'): array
     {
         $user = User::factory()->create();
-        $account = Account::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'currency' => 'VND', 'opening_balance' => '0.000']);
+        $scope = app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->getOrCreate();
+        $scope->update(['currency_code' => $currency]);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $scope->id, 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'currency' => $currency, 'opening_balance' => '0.000']);
         $incomeCategory = Category::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'name' => 'Income', 'type' => 'income', 'is_active' => true]);
         $expenseCategory = Category::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
         $incomeSub = SubCategory::create(['finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(), 'category_id' => $incomeCategory->id, 'name' => 'Salary', 'is_active' => true]);

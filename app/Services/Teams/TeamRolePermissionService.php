@@ -10,6 +10,7 @@ use App\Models\FinanceScopeMember;
 use App\Models\Role;
 use App\Models\User;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -23,7 +24,7 @@ final class TeamRolePermissionService
 
     public function update(User $actor, FinanceScope $team, Role $role, array $permissions, string $version): void
     {
-        DB::transaction(function () use ($actor, $team, $role, $permissions, $version): void {
+        app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($actor, $team, $role, $permissions, $version): void {
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             abort_unless($team->type === FinanceScopeType::Team && $team->status === 'active', 404);
             app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $team->id, 'role');

@@ -16,6 +16,61 @@ class ProjectGoalTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_goal_dates_resolve_missing_midnight_with_goal_permissions(): void
+    {
+        $fixture = $this->projectGoalFixture(['goals.view', 'goals.create', 'goals.deposit']);
+        $project = $fixture['project'];
+        $project->financeScope->update(['business_timezone' => 'America/Sao_Paulo']);
+        $base = '/projects/'.$project->code.'/goals';
+        $choice = ['time' => '01:00:00', 'offset_seconds' => -7200];
+        $payload = [...$this->payload($fixture), 'name' => 'Project DST Goal', 'target_date' => '2018-11-04',
+            'scope_settings_version' => 0, 'date_resolutions' => ['target_date' => $choice]];
+        $this->actingAs($fixture['user'])->getJson($base.'/date-resolution?date=2018-11-04&time=01:00:00&scope_settings_version=0')
+            ->assertOk()->assertJsonPath('candidates.0.offset_seconds', -7200);
+        $this->postJson($base, $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $goal = Goal::query()->where('finance_scope_id', $project->finance_scope_id)->where('name', 'Project DST Goal')->firstOrFail();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $project->finance_scope_id, 'entity_type' => 'goal',
+            'entity_id' => $goal->id, 'field_key' => 'target_date', 'instant_utc' => '2018-11-04 03:00:00.000000', 'source_kind' => 'explicit_local']);
+        $deposit = ['amount' => '100', 'recorded_on' => '2018-11-04', 'idempotency_key' => 'project-dst-deposit',
+            'scope_settings_version' => 0, 'date_resolutions' => ['recorded_on' => $choice]];
+        $invalid = $deposit;
+        $invalid['date_resolutions']['recorded_on']['offset_seconds'] = -10800;
+        $this->postJson($base.'/'.$goal->id.'/deposit', $invalid)->assertUnprocessable()->assertJsonValidationErrors('recorded_on');
+        $this->assertSame('0.000', $goal->fresh()->deposit_amount);
+        $this->postJson($base.'/'.$goal->id.'/deposit', $deposit)->assertRedirect()->assertSessionHasNoErrors();
+        $history = \App\Models\GoalProgressHistory::query()->where('goal_id', $goal->id)->firstOrFail();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $project->finance_scope_id, 'entity_type' => 'goal_progress_history',
+            'entity_id' => $history->id, 'field_key' => 'recorded_on', 'instant_utc' => '2018-11-04 03:00:00.000000', 'source_kind' => 'explicit_local']);
+        $this->postJson($base.'/'.$goal->id.'/deposit', $deposit)->assertRedirect();
+        $this->assertSame('100.000', $goal->fresh()->deposit_amount);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $project->finance_scope_id)->update(['settings_version' => 1]);
+        $this->getJson($base.'/date-resolution?date=2018-11-04&time=01:00:00&scope_settings_version=0')
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->actingAs(User::factory()->create())->getJson($base.'/date-resolution?date=2018-11-04&time=01:00:00&scope_settings_version=1')
+            ->assertNotFound();
+    }
+
+    public function test_project_goal_forms_and_new_deposit_reject_old_scope_version(): void
+    {
+        $fixture = $this->projectGoalFixture(['goals.view', 'goals.create', 'goals.update', 'goals.deposit']);
+        $url = '/projects/'.$fixture['project']->code.'/goals';
+        $goal = $fixture['projectGoal'];
+        $payload = $this->payload($fixture);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['project']->finance_scope_id)->update(['settings_version' => 1]);
+        $this->actingAs($fixture['user'])->postJson($url, [...$payload, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->putJson($url.'/'.$goal->id, [...$payload, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $deposit = ['amount' => '10', 'recorded_on' => '2026-12-01', 'idempotency_key' => 'project-version-deposit'];
+        $this->postJson($url.'/'.$goal->id.'/deposit', [...$deposit, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('Project Goal', $goal->fresh()->name);
+        $this->put($url.'/'.$goal->id, [...$payload, 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->post($url.'/'.$goal->id.'/deposit', [...$deposit, 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->post($url.'/'.$goal->id.'/deposit', [...$deposit, 'scope_settings_version' => 0])->assertSessionHasNoErrors();
+        $this->assertSame('10.000', $goal->fresh()->deposit_amount);
+    }
+
     public function test_paused_project_goals_remain_readable_but_reject_writes(): void
     {
         $fixture = $this->projectGoalFixture(['goals.view', 'goals.create', 'goals.update', 'goals.delete', 'goals.deposit']);
@@ -91,9 +146,10 @@ class ProjectGoalTest extends TestCase
         $otherGoal = Goal::create([
             'created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
             'finance_scope_id' => $fixture['project']->finance_scope_id,
-            'account_id' => $fixture['globalAccount']->id, 'name' => 'Other goal',
+            'account_id' => null, 'name' => 'Other goal',
             'opening_amount' => '0', 'target_amount' => '1000', 'deposit_amount' => '0', 'status' => 'active',
         ]);
+        \Illuminate\Support\Facades\DB::table('goals')->where('id', $otherGoal->id)->update(['account_id' => $fixture['globalAccount']->id]);
         $this->putJson('/projects/'.$fixture['project']->code.'/goals/'.$otherGoal->id, $this->payload($fixture))
             ->assertUnprocessable()->assertJsonValidationErrors('account_id');
         $fixture['projectAccount']->delete();
@@ -128,7 +184,7 @@ class ProjectGoalTest extends TestCase
         $fixture = $this->projectGoalFixture(['accounts.global.use', 'goals.create', 'goals.view']);
         $organization = \App\Models\FinanceScope::create([
             'type' => 'organization', 'name' => 'Second Organization', 'code' => 'SECOND-ORG',
-            'owner_user_id' => $fixture['user']->id, 'created_by_user_id' => $fixture['user']->id, 'status' => 'active',
+            'currency_code' => 'VND', 'owner_user_id' => $fixture['user']->id, 'created_by_user_id' => $fixture['user']->id, 'status' => 'active',
         ]);
         $fixture['project']->financeScope->update(['parent_scope_id' => $organization->id]);
         $account = Account::create([

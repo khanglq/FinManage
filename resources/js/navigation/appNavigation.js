@@ -33,8 +33,8 @@ export const appNavigation = [
             { key: 'transactions', label: 'Tất cả giao dịch', labelKey: 'transactions_all', href: '/transactions', icon: ReceiptText, exact: true, permission: 'transactions.view' },
             { key: 'income', label: 'Thu', labelKey: 'income', href: '/income', icon: ArrowDownToLine, exact: true, permission: 'transactions.view' },
             { key: 'expense', label: 'Chi', labelKey: 'expense', href: '/expense', icon: ArrowUpFromLine, exact: true, permission: 'transactions.view' },
-            { key: 'upcoming-income', label: 'Thu sắp tới', labelKey: 'upcoming_income', href: '/upcoming-income', icon: ArrowDownToLine, exact: true, permission: 'transactions.view' },
-            { key: 'upcoming-expense', label: 'Chi sắp tới', labelKey: 'upcoming_expense', href: '/upcoming-expense', icon: ArrowUpFromLine, exact: true, permission: 'transactions.view' },
+            { key: 'upcoming-income', label: 'Thu dự kiến', labelKey: 'upcoming_income', href: '/upcoming-income', icon: ArrowDownToLine, exact: true, permission: 'transactions.view' },
+            { key: 'upcoming-expense', label: 'Chi dự kiến', labelKey: 'upcoming_expense', href: '/upcoming-expense', icon: ArrowUpFromLine, exact: true, permission: 'transactions.view' },
         ],
     },
     {
@@ -50,7 +50,7 @@ export const appNavigation = [
             { key: 'personal-categories', label: 'Hang muc ca nhan', labelKey: 'personal_categories', href: '/personal/finance/categories', icon: FolderTree },
             { key: 'personal-budgets', labelKey: 'personal_budgets', href: '/personal/finance/budgets', icon: ClipboardList },
             { key: 'personal-goals', labelKey: 'personal_goals', href: '/personal/finance/goals', icon: Goal },
-            { key: 'personal-reports', labelKey: 'personal_reports', href: '/personal/finance/reports', icon: BarChart3 },
+            { key: 'personal-reports', labelKey: 'personal_reports', href: '/personal/finance/reports/hub', activePrefix: '/personal/finance/reports', icon: BarChart3 },
         ],
     },
     {
@@ -84,7 +84,7 @@ export const appNavigation = [
             { key: 'project-categories', label: 'Hạng mục project', labelKey: 'project_categories_menu', projectPath: '/categories', icon: FolderTree, projectPermission: 'categories.view' },
             { key: 'project-members', label: 'Thành viên project', labelKey: 'project_members_menu', projectPath: '/members', icon: Users, projectPermission: 'projects.members.manage' },
             { key: 'project-roles', label: 'Vai trò project', labelKey: 'project_roles_menu', projectPath: '/roles', icon: ShieldCheck, projectPermission: 'projects.roles.manage' },
-            { key: 'project-reports', label: 'Báo cáo project', labelKey: 'project_reports_menu', projectPath: '/reports', icon: BarChart3, projectPermission: 'reports.categories.view' },
+            { key: 'project-reports', label: 'Báo cáo project', labelKey: 'project_reports_menu', projectPath: '/reports/hub', projectActivePath: '/reports', icon: BarChart3, projectPermission: 'reports.categories.view' },
         ],
     },
     {

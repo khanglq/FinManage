@@ -7,6 +7,7 @@ use App\Http\Controllers\Personal\Concerns\ResolvesPersonalFinanceScope;
 use App\Models\Category;
 use App\Models\SubCategory;
 use App\Services\Categories\CategoryTreeService;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -76,16 +77,17 @@ class PersonalCategoryController extends Controller
     public function storeSubCategory(Request $request): RedirectResponse
     {
         $scope = $this->personalScope($request);
-        $data = $this->validatedSubCategory($request, $scope->id);
-        $tree = $this->categoryTree->resolveDepthAndPath((int) $data['category_id'], $data['parent_id'] ?? null);
-
-        $subCategory = SubCategory::create([
-            ...$data,
-            ...$tree,
-            'finance_scope_id' => $scope->id,
-            'project_id' => null,
-        ]);
-        $this->categoryTree->finalizePath($subCategory);
+        app(ScopeWriteFence::class)->run([(int) $scope->id], function () use ($request, $scope): void {
+            $data = $this->validatedSubCategory($request, $scope->id);
+            $tree = $this->categoryTree->resolveDepthAndPath((int) $data['category_id'], $data['parent_id'] ?? null);
+            $subCategory = SubCategory::create([
+                ...$data,
+                ...$tree,
+                'finance_scope_id' => $scope->id,
+                'project_id' => null,
+            ]);
+            $this->categoryTree->finalizePath($subCategory);
+        });
 
         return back()->with('success', __('lang.sub_category_created'));
     }
@@ -93,12 +95,13 @@ class PersonalCategoryController extends Controller
     public function updateSubCategory(Request $request, SubCategory $subCategory): RedirectResponse
     {
         $scope = $this->personalScope($request);
-        $subCategory = $this->personalSubCategory($request, $subCategory);
-        $data = $this->validatedSubCategory($request, $scope->id, $subCategory);
-        $tree = $this->categoryTree->resolveDepthAndPath((int) $data['category_id'], $data['parent_id'] ?? null, $subCategory);
-
-        $subCategory->update([...$data, ...$tree]);
-        $this->categoryTree->rebuildSubtreePaths($subCategory->refresh());
+        app(ScopeWriteFence::class)->run([(int) $scope->id], function () use ($request, $scope, $subCategory): void {
+            $subCategory = $this->personalSubCategory($request, $subCategory->refresh());
+            $data = $this->validatedSubCategory($request, $scope->id, $subCategory);
+            $tree = $this->categoryTree->resolveDepthAndPath((int) $data['category_id'], $data['parent_id'] ?? null, $subCategory);
+            $subCategory->update([...$data, ...$tree]);
+            $this->categoryTree->rebuildSubtreePaths($subCategory->refresh());
+        });
 
         return back()->with('success', __('lang.sub_category_updated'));
     }

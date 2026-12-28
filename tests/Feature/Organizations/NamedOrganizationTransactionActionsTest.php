@@ -21,6 +21,91 @@ class NamedOrganizationTransactionActionsTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_organization_scheduled_payment_accepts_explicit_repeated_midnight(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Payment DST', 'code' => 'PAYMENT-DST']);
+        $org->forceFill(['business_timezone' => 'America/Havana'])->save();
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND', 'is_active' => true]);
+        $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expenses', 'type' => 'expense']);
+        $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Expense']);
+        $role = Role::where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail();
+        RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
+        $transaction = Transaction::recordForCurrency('VND', ['finance_scope_id' => $org->id, 'created_by_user_id' => $owner->id,
+            'account_id' => $account->id, 'sub_category_id' => $leaf->id, 'name' => 'Org scheduled DST', 'amount' => 12,
+            'type' => 'upcoming_expense', 'status' => 'upcoming', 'transaction_date' => '2020-10-31']);
+        $payment = ['account_id' => $account->id, 'payment_date' => '2020-11-01', 'scope_settings_version' => 0,
+            'date_resolutions' => ['payment_date' => ['time' => '00:00:00', 'offset_seconds' => -18000]]];
+        $this->actingAs($owner)->post('/organizations/'.$org->code.'/transactions/'.$transaction->id.'/pay', $payment)
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $org->id, 'entity_type' => 'transaction',
+            'entity_id' => $transaction->id, 'field_key' => 'transaction_date', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -18000, 'instant_utc' => '2020-11-01 05:00:00.000000']);
+    }
+
+    public function test_organization_export_rechecks_revoked_permission_before_streaming(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Export permission', 'code' => 'ORG-EXPORT-PERMISSION']);
+        $response = $this->actingAs($owner)->get('/organizations/'.$org->code.'/transactions/export')->assertOk();
+        Role::query()->where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail()
+            ->revokePermissionTo('transactions.export');
+        $level = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('Revoked permission must prevent the export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $inner = $exception->getInnerException();
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $inner);
+            $this->assertSame(403, $inner->getStatusCode());
+            $this->assertSame('', ob_get_contents());
+        } finally {
+            while (ob_get_level() > $level) ob_end_clean();
+        }
+    }
+
+    public function test_organization_export_waits_if_scope_is_already_changing(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Export fence', 'code' => 'ORG-EXPORT-FENCE']);
+        $this->startOrganizationChange((int) $org->id);
+        $this->actingAs($owner)->getJson('/organizations/'.$org->code.'/transactions/export')->assertStatus(409);
+    }
+
+    public function test_organization_export_rechecks_scope_before_streaming(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Export race', 'code' => 'ORG-EXPORT-RACE']);
+        $response = $this->actingAs($owner)->get('/organizations/'.$org->code.'/transactions/export')->assertOk();
+        $this->startOrganizationChange((int) $org->id);
+        $level = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('A changing organization must not stream a partial export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $inner = $exception->getInnerException();
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $inner);
+            $this->assertSame(409, $inner->getStatusCode());
+            $this->assertSame('', ob_get_contents());
+        } finally {
+            while (ob_get_level() > $level) ob_end_clean();
+        }
+    }
+
+    private function startOrganizationChange(int $scopeId): void
+    {
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scopeId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)->update(['active_change_id' => $run]);
+    }
+
     public function test_unscoped_transaction_endpoints_are_retired(): void
     {
         $this->seed(PermissionSeeder::class);
@@ -77,13 +162,14 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $owner = User::factory()->create(['status' => 'active']);
         $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Summary', 'code' => 'ORG-SUMMARY']);
         $role = Role::where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail();
+        $org->update(['currency_code' => null]); // Legacy mixed-currency data.
         foreach ([['VND', 'Allowed VND', '100', true, false], ['USD', 'Allowed USD', '3.25', true, false],
             ['VND', 'Voided', '900', true, true], ['VND', 'Hidden', '800', false, false]] as [$currency, $name, $amount, $allowed, $voided]) {
-            $account = Account::create(['finance_scope_id' => $org->id, 'name' => $name, 'currency' => $currency]);
+            $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => $name, 'currency' => $currency]);
             $category = Category::create(['finance_scope_id' => $org->id, 'name' => $name, 'type' => 'expense']);
             $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => $name]);
             if ($allowed) RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
-            $transaction = Transaction::create(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
+            $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
                 'created_by_user_id' => $owner->id, 'name' => $name, 'amount' => $amount, 'type' => 'expense',
                 'status' => 'settled', 'transaction_date' => '2026-12-01']);
             if ($voided) $transaction->delete();
@@ -100,12 +186,12 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $owner = User::factory()->create(['status' => 'active']);
         $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Filters', 'code' => 'TRANSACTION-FILTERS']);
         $role = Role::where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail();
-        $account = Account::create(['finance_scope_id' => $org->id, 'name' => 'Filter wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => 'Filter wallet', 'currency' => 'VND']);
         $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Filter expenses', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Allowed']);
         RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
         foreach ([['Relevant invoice', '2026-12-03'], ['Other invoice', '2026-12-04'], ['Relevant older', '2026-11-03']] as [$name, $date]) {
-            Transaction::create(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
                 'created_by_user_id' => $owner->id, 'name' => $name, 'amount' => 100, 'currency_snapshot' => 'VND',
                 'type' => 'expense', 'status' => 'settled', 'transaction_date' => $date]);
         }
@@ -131,10 +217,10 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $role->givePermissionTo('transactions.view');
         FinanceScopeMember::create(['finance_scope_id' => $org->id, 'user_id' => $viewer->id, 'status' => 'active']);
         app(PermissionProvider::class)->assignRole($viewer, $org, $role->id);
-        $account = Account::create(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
         $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expenses', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Supplies']);
-        $transaction = Transaction::create(['finance_scope_id' => $org->id, 'account_id' => $account->id,
+        $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $org->id, 'account_id' => $account->id,
             'sub_category_id' => $leaf->id,
             'created_by_user_id' => $owner->id, 'name' => 'Recorded', 'amount' => 100, 'currency_snapshot' => 'VND',
             'type' => 'expense', 'status' => 'settled', 'transaction_date' => '2026-12-01']);
@@ -156,7 +242,7 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $role->givePermissionTo(['transactions.view', 'transactions.export']);
         FinanceScopeMember::create(['finance_scope_id' => $org->id, 'user_id' => $reader->id, 'status' => 'active']);
         app(PermissionProvider::class)->assignRole($reader, $org, $role->id);
-        $account = Account::create(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
         foreach (['Visible historical', 'Hidden secret'] as $name) {
             $category = Category::create(['finance_scope_id' => $org->id, 'name' => $name, 'type' => 'expense']);
             $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => $name]);
@@ -164,7 +250,7 @@ class NamedOrganizationTransactionActionsTest extends TestCase
                 RoleCategoryPermission::create(['role_id' => $role->id, 'sub_category_id' => $leaf->id]);
                 $leaf->delete();
             }
-            Transaction::create(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
                 'created_by_user_id' => $owner->id, 'name' => $name, 'amount' => 100, 'currency_snapshot' => 'VND',
                 'type' => 'expense', 'status' => 'settled', 'transaction_date' => '2026-12-01']);
         }
@@ -184,11 +270,11 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $viewerRole->givePermissionTo('transactions.view');
         FinanceScopeMember::create(['finance_scope_id' => $org->id, 'user_id' => $viewer->id, 'status' => 'active']);
         app(PermissionProvider::class)->assignRole($viewer, $org, $viewerRole->id);
-        $account = Account::create(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'name' => 'Wallet', 'currency' => 'VND']);
         $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expenses', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Leaf']);
         RoleCategoryPermission::create(['role_id' => $ownerRole->id, 'category_id' => $category->id]);
-        $transaction = Transaction::create(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
+        $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['finance_scope_id' => $org->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
             'created_by_user_id' => $owner->id, 'name' => 'Receipt transaction', 'amount' => 100, 'currency_snapshot' => 'VND',
             'type' => 'expense', 'status' => 'settled', 'transaction_date' => '2026-12-01']);
         $transaction->forceFill(['receipt_path' => 'receipt-staging/objects/test-receipt.pdf', 'receipt_original_name' => 'test.pdf',
@@ -220,7 +306,7 @@ class NamedOrganizationTransactionActionsTest extends TestCase
         $org = $service->create($owner, ['name' => 'One', 'code' => 'actions-one']);
         $other = $service->create($owner, ['name' => 'Two', 'code' => 'actions-two']);
         $role = Role::query()->where('finance_scope_id', $org->id)->firstOrFail();
-        $account = Account::create(['finance_scope_id' => $org->id, 'created_by_user_id' => $owner->id, 'name' => 'Wallet', 'currency' => 'VND']);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['finance_scope_id' => $org->id, 'created_by_user_id' => $owner->id, 'name' => 'Wallet', 'currency' => 'VND']);
         $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expenses', 'type' => 'expense', 'is_active' => true]);
         $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Supplies', 'depth' => 1, 'is_active' => true]);
         $leaf->update(['path' => "/{$leaf->id}/"]);

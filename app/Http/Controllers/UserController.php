@@ -4,8 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Models\Role;
 use App\Models\User;
+use App\Contracts\Auth\PermissionProvider;
+use App\Services\Auth\PermissionScopeContext;
+use App\Services\Auth\AdminUserMemberships;
+use App\Services\Auth\SystemUserManagerGuard;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -14,9 +19,19 @@ class UserController extends Controller
 {
     public function index(Request $request): Response
     {
+        $users = User::query()->with('roles')->orderBy('name')->get();
+        $memberships = app(AdminUserMemberships::class)->forViewer($request->user(), $users->modelKeys());
         return Inertia::render('Settings/Users', [
-            'users' => User::query()->with('roles')->orderBy('name')->get(),
-            'roles' => Role::query()->orderBy('name')->get(),
+            'users' => $users->map(function (User $user) use ($memberships): array {
+                $roles = $user->roles->map(fn (Role $role) => $role->only(['id', 'name', 'display_name']))->values()->all();
+                return [...$user->only(['id', 'name', 'email', 'phone', 'status']), 'roles' => $roles,
+                    'system_roles' => $roles, 'workspace_memberships' => $memberships[(int) $user->id] ?? []];
+            }),
+            'roles' => Role::query()->whereNull('finance_scope_id')->whereNull('project_id')->where('guard_name', 'web')
+                ->with('permissions')->orderBy('name')->get()->map(fn (Role $role) => [
+                    'id' => $role->id, 'name' => $role->name, 'display_name' => $role->display_name,
+                    'can_assign' => $role->permissions->every(fn ($permission) => app(PermissionProvider::class)->canInSystem($request->user(), $permission->name)),
+                ]),
         ]);
     }
 
@@ -26,8 +41,13 @@ class UserController extends Controller
         $roles = $data['roles'] ?? [];
         unset($data['roles']);
 
-        $user = User::create($data);
-        $user->syncRoles($roles);
+        DB::transaction(function () use ($request, $data, $roles): void {
+            $guard = app(SystemUserManagerGuard::class);
+            $guard->lock();
+            $guard->assertDelegable($request->user(), $roles);
+            $user = User::create($data);
+            app(PermissionScopeContext::class)->runSystem(fn () => $user->syncRoles($roles));
+        });
 
         return back()->with('success', __('lang.user_created'));
     }
@@ -35,15 +55,25 @@ class UserController extends Controller
     public function update(Request $request, User $user): RedirectResponse
     {
         $data = $this->validatedData($request, $user);
-        $roles = $data['roles'] ?? [];
+        $roles = $data['roles'] ?? null;
         unset($data['roles']);
 
         if (! $request->filled('password')) {
             unset($data['password']);
         }
 
-        $user->update($data);
-        $user->syncRoles($roles);
+        DB::transaction(function () use ($request, $user, $data, $roles): void {
+            $guard = app(SystemUserManagerGuard::class);
+            $guard->lock();
+            $user = User::query()->lockForUpdate()->findOrFail($user->id);
+            $guard->assertManagersRemain($user, $data['status'], $roles);
+            if ($roles !== null) {
+                $current = app(PermissionProvider::class)->roleIdsForUserInSystem($user);
+                $guard->assertDelegable($request->user(), $roles, $current);
+            }
+            $user->update($data);
+            if ($roles !== null) app(PermissionScopeContext::class)->runSystem(fn () => $user->syncRoles($roles));
+        });
 
         return back()->with('success', __('lang.user_updated'));
     }
@@ -52,7 +82,13 @@ class UserController extends Controller
     {
         abort_if($user->is($request->user()), 422, __('lang.cannot_delete_current_user'));
 
-        $user->delete();
+        DB::transaction(function () use ($user): void {
+            $guard = app(SystemUserManagerGuard::class);
+            $guard->lock();
+            $user = User::query()->lockForUpdate()->findOrFail($user->id);
+            $guard->assertManagersRemain($user, 'inactive', null);
+            $user->delete();
+        });
 
         return back()->with('success', __('lang.user_deleted'));
     }
@@ -69,7 +105,7 @@ class UserController extends Controller
             'status' => ['required', Rule::in(['active', 'inactive'])],
             'password' => [$user ? 'nullable' : 'required', 'string', 'min:8'],
             'roles' => ['array'],
-            'roles.*' => ['integer', 'exists:roles,id'],
+            'roles.*' => ['integer', 'distinct', Rule::exists('roles', 'id')->whereNull('finance_scope_id')->whereNull('project_id')->where('guard_name', 'web')],
         ]);
     }
 }

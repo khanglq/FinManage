@@ -113,12 +113,17 @@ final class WorkspaceEntryResolver
             return null;
         }
 
-        return $this->firstAllowed($user, $scope, '/teams/'.rawurlencode((string) $scope->code), [
+        $base = '/teams/'.rawurlencode((string) $scope->code);
+        $ownerSettings = config('finmanage.team_lifecycle_enabled', false) && $user->status === 'active'
+            && (int) $scope->owner_user_id === (int) $user->id;
+        if ($ownerSettings && $scope->status === 'archived') return $base.'/settings';
+
+        return $this->firstAllowed($user, $scope, $base, [
             'teams.view' => '', 'transactions.view' => '/transactions', 'accounts.view' => '/accounts',
             'categories.view' => '/categories', 'teams.contributions.view' => '/contributions',
             'teams.settlements.view' => '/settlements', 'teams.members.manage' => '/members',
             'reports.view' => '/reports',
-        ]);
+        ]) ?? ($ownerSettings ? $base.'/settings' : null);
     }
 
     private function activeMember(User $user, FinanceScope $scope): bool

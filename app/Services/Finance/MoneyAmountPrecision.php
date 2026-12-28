@@ -25,11 +25,7 @@ final class MoneyAmountPrecision
     public function assertAllowed(string|int|float $amount, ?string $currency, string $field = 'amount'): void
     {
         $currency = strtoupper($currency ?: (string) config('finmanage.currency', 'VND'));
-        $scale = match ($currency) {
-            'VND' => 0,
-            'USD' => 2,
-            default => null,
-        };
+        $scale = CurrencyCatalog::SCALES[$currency] ?? null;
         if ($scale === null) {
             throw ValidationException::withMessages([$field => __('lang.unsupported_money_currency', ['currency' => $currency])]);
         }

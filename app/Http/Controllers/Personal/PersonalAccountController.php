@@ -6,6 +6,7 @@ use App\Actions\Accounts\DeleteAccount;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Personal\Concerns\ResolvesPersonalFinanceScope;
 use App\Models\Account;
+use App\Models\FinanceScope;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -17,7 +18,11 @@ class PersonalAccountController extends Controller
 
     public function index(Request $request): Response
     {
-        $scope = $this->personalScope($request);
+        return $this->personalReadSnapshot($request, fn (FinanceScope $scope): Response => $this->listing($scope));
+    }
+
+    private function listing(FinanceScope $scope): Response
+    {
         $accounts = Account::query()
             ->forFinanceScope($scope)
             ->withCount(['transactions' => fn ($query) => $query->where('finance_scope_id', $scope->id)])

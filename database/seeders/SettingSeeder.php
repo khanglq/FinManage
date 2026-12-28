@@ -9,7 +9,7 @@ class SettingSeeder extends Seeder
 {
     public function run(): void
     {
-        Setting::updateOrCreate(
+        Setting::firstOrCreate(
             ['user_id' => null, 'key' => 'application'],
             [
                 'value' => [

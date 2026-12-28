@@ -24,6 +24,7 @@ const statusOptions = computed(() => [
 const editingId = ref(null);
 const showFormModal = ref(false);
 const pendingConfirmation = ref(null);
+const editingMemberships = ref([]);
 const form = useForm({
     name: '',
     email: '',
@@ -35,6 +36,7 @@ const form = useForm({
 
 function resetEditor() {
     editingId.value = null;
+    editingMemberships.value = [];
     form.reset();
     form.clearErrors();
 }
@@ -62,6 +64,7 @@ function submit() {
 
 function edit(user) {
     editingId.value = user.id;
+    editingMemberships.value = user.workspace_memberships || [];
     form.name = user.name;
     form.email = user.email;
     form.phone = user.phone || '';
@@ -105,7 +108,7 @@ function confirmPendingAction() {
                     <tr>
                         <th>{{ t('user', 'Người dùng') }}</th>
                         <th>{{ t('phone', 'Điện thoại') }}</th>
-                        <th>{{ t('roles', 'Vai trò') }}</th>
+                        <th>{{ t('system_roles', 'Vai trò hệ thống') }}</th>
                         <th>{{ t('status', 'Trạng thái') }}</th>
                         <th class="text-end">{{ t('actions', 'Thao tác') }}</th>
                     </tr>
@@ -118,7 +121,7 @@ function confirmPendingAction() {
                         </td>
                         <td>{{ user.phone || '—' }}</td>
                         <td>
-                            <span v-for="role in user.roles" :key="role.id" class="badge bg-light text-dark me-1">{{ role.name }}</span>
+                            <span v-for="role in user.system_roles" :key="role.id" class="badge bg-light text-dark me-1">{{ role.display_name || role.name }}</span>
                         </td>
                         <td>
                             <StatusBadge :tone="user.status === 'active' ? 'success' : 'neutral'">
@@ -171,13 +174,27 @@ function confirmPendingAction() {
                 <input id="user-password" v-model="form.password" class="form-control" type="password" :placeholder="editingId ? t('new_password_keep_blank', 'Mật khẩu mới (để trống nếu giữ nguyên)') : t('password', 'Mật khẩu')">
             </FormField>
             <fieldset>
-                <legend class="form-label small mb-2">{{ t('roles', 'Vai trò') }}</legend>
+                <legend class="form-label small mb-2">{{ t('system_roles', 'System roles') }}</legend>
                 <label v-for="role in roles" :key="role.id" class="form-check">
-                    <input v-model="form.roles" class="form-check-input" type="checkbox" :value="role.id" :aria-label="role.name">
+                    <input v-model="form.roles" class="form-check-input" type="checkbox" :value="role.id" :aria-label="role.name" :disabled="role.can_assign === false && !form.roles.includes(role.id)">
                     <span class="form-check-label">{{ role.name }}</span>
+                    <small v-if="role.can_assign === false" class="d-block text-muted">{{ t('role_delegation_exceeds_permissions', 'You cannot grant permissions outside your own access.') }}</small>
                 </label>
                 <div v-if="form.errors.roles" class="invalid-feedback d-block">{{ form.errors.roles }}</div>
             </fieldset>
+            <section v-if="editingId" aria-labelledby="user-workspace-memberships-label" class="mt-3">
+                <h3 id="user-workspace-memberships-label" class="h6">{{ t('workspace_memberships', 'Workspace memberships') }}</h3>
+                <p class="text-muted small">{{ t('workspace_memberships_scope_help', 'Only workspaces you can access are shown. Manage their roles in each workspace.') }}</p>
+                <p v-if="!editingMemberships.length" class="text-muted small">{{ t('workspace_memberships_empty', 'No visible workspace memberships.') }}</p>
+                <ul v-else class="list-group" data-testid="user-workspace-memberships">
+                    <li v-for="membership in editingMemberships" :key="membership.scope_id" class="list-group-item">
+                        <strong>{{ membership.name }}</strong> <span class="text-muted">({{ membership.code }})</span>
+                        <div class="small">{{ t('workspace_type_' + membership.type, membership.type) }} · {{ t('status_' + membership.membership_status, membership.membership_status) }} · {{ t('workspace_status', 'Workspace status') }}: {{ t('status_' + membership.scope_status, membership.scope_status) }}</div>
+                        <div v-if="membership.roles.length" class="small">{{ membership.roles.map(role => role.display_name || role.name).join(', ') }}</div>
+                        <div v-else class="small text-muted">{{ t('workspace_no_assigned_role', 'No assigned role') }}</div>
+                    </li>
+                </ul>
+            </section>
         </FormModalShell>
 
         <ConfirmDialog

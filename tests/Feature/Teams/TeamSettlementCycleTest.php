@@ -24,13 +24,60 @@ class TeamSettlementCycleTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_settlement_preview_automatically_anchors_repeated_midnight_and_replays(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Automatic DST settlement', 'business_timezone' => 'America/Havana']);
+        $service = app(TeamSettlementService::class);
+        $preview = $service->preview($team, '2020-11-01', '2020-11-02', $owner, 0, true);
+        $batch = $service->closeBatch($team, '2020-11-01', '2020-11-02', $owner, $preview['token']);
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $team->id, 'entity_type' => 'team_settlement_batch',
+            'entity_id' => $batch->id, 'field_key' => 'period_start', 'source_kind' => 'auto_local',
+            'origin_offset_seconds' => -14400, 'instant_utc' => '2020-11-01 04:00:00.000000']);
+        $this->assertSame($batch->id, $service->closeBatch($team, '2020-11-01', '2020-11-02', $owner, $preview['token'])->id);
+    }
+
+    public function test_settlement_preview_binds_explicit_repeated_midnight_to_close_and_replay(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'DST settlement', 'business_timezone' => 'America/Havana']);
+        $service = app(TeamSettlementService::class);
+        $choices = ['period_start' => ['time' => '00:00:00', 'offset_seconds' => -18000]];
+        try {
+            $service->preview($team, '2020-11-01', '2020-11-02', $owner, 0, true,
+                ['period_start' => ['time' => '00:00:00', 'offset_seconds' => 0]]);
+            $this->fail('An invalid offset must be rejected before preview.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('period_start', $error->errors());
+        }
+        $this->assertSame(0, $team->teamSettlementBatches()->count());
+        $preview = $service->preview($team, '2020-11-01', '2020-11-02', $owner, 0, true, $choices);
+        $other = $service->preview($team, '2020-11-01', '2020-11-02', $owner, 0, true,
+            ['period_start' => ['time' => '00:00:00', 'offset_seconds' => -14400]]);
+        $batch = $service->closeBatch($team, '2020-11-01', '2020-11-02', $owner, $preview['token']);
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $team->id, 'entity_type' => 'team_settlement_batch',
+            'entity_id' => $batch->id, 'field_key' => 'period_start', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -18000, 'instant_utc' => '2020-11-01 05:00:00.000000']);
+        $this->assertSame($batch->id, $service->closeBatch($team, '2020-11-01', '2020-11-02', $owner, $preview['token'])->id);
+        try {
+            $service->closeBatch($team, '2020-11-01', '2020-11-02', $owner, $other['token']);
+            $this->fail('Different offset must not replay the existing batch.');
+        } catch (ValidationException $error) {
+            $this->assertArrayHasKey('preview', $error->errors());
+        }
+        $this->assertSame(1, $team->teamSettlementBatches()->count());
+    }
+
     public function test_close_rejects_mixed_team_even_when_period_has_no_splits(): void
     {
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Mixed currency']);
+        $team->update(['currency_code' => null]); // Legacy mixed-currency data.
         foreach (['VND', 'USD'] as $currency) {
-            Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency]);
         }
         try {
@@ -104,6 +151,93 @@ class TeamSettlementCycleTest extends TestCase
         );
     }
 
+    public function test_settlement_preview_and_close_replay_wait_for_team_scope_change(): void
+    {
+        $fixture = $this->settlementFixture();
+        $team = $fixture['team'];
+        $owner = $fixture['owner'];
+        $service = app(TeamSettlementService::class);
+        $preview = $service->preview($team, '2026-07-01', '2026-07-31', $owner);
+        $batch = $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']);
+        $revision = (int) $team->fresh()->data_revision;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'settlement-fence',
+            'run_type' => 'timezone', 'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id,
+            'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+        foreach ([
+            fn () => $service->preview($team, '2026-08-01', '2026-08-31', $owner),
+            fn () => $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']),
+        ] as $operation) {
+            try {
+                $operation();
+                $this->fail('Settlement preview and replay must wait for the scope change.');
+            } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+        }
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => null]);
+        $this->assertSame($batch->id, $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token'])->id);
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+    }
+
+    public function test_settlement_preview_is_stale_after_team_timezone_settings_change(): void
+    {
+        $fixture = $this->settlementFixture();
+        $service = app(TeamSettlementService::class);
+        $preview = $service->preview($fixture['team'], '2026-07-01', '2026-07-31', $fixture['owner']);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['team']->id)
+            ->update(['business_timezone' => 'America/Los_Angeles', 'settings_version' => \Illuminate\Support\Facades\DB::raw('settings_version + 1')]);
+        try {
+            $service->closeBatch($fixture['team'], '2026-07-01', '2026-07-31', $fixture['owner'], $preview['token']);
+            $this->fail('A settlement preview must be refreshed after the team timezone changes.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('preview', $exception->errors());
+        }
+        $this->assertSame(0, $fixture['team']->teamSettlementBatches()->count());
+        $this->assertSame(0, $fixture['team']->teamMemberSettlements()->count());
+    }
+
+    public function test_closed_settlement_replay_returns_original_batch_after_timezone_projection_changes(): void
+    {
+        $fixture = $this->settlementFixture();
+        $team = $fixture['team'];
+        $owner = $fixture['owner'];
+        $service = app(TeamSettlementService::class);
+        $preview = $service->preview($team, '2026-07-01', '2026-07-31', $owner);
+        $batch = $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']);
+        \Illuminate\Support\Facades\DB::table('team_settlement_batches')->where('id', $batch->id)
+            ->update(['period_start' => '2026-06-30', 'period_end' => '2026-07-30']);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $team->id)
+            ->update(['business_timezone' => 'America/Los_Angeles', 'settings_version' => \Illuminate\Support\Facades\DB::raw('settings_version + 1')]);
+        $revision = (int) $team->fresh()->data_revision;
+
+        $replay = $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']);
+        $this->assertSame($batch->id, $replay->id);
+        $this->assertSame('2026-06-30', $replay->period_start->toDateString());
+        $this->assertSame(1, $fixture['team']->teamSettlementBatches()->count());
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+    }
+
+    public function test_closed_settlement_replay_rechecks_current_category_grants(): void
+    {
+        $fixture = $this->settlementFixture();
+        $team = $fixture['team'];
+        $owner = $fixture['owner'];
+        $service = app(TeamSettlementService::class);
+        $preview = $service->preview($team, '2026-07-01', '2026-07-31', $owner);
+        $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']);
+        $role = Role::query()->where('finance_scope_id', $team->id)->where('name', 'team-owner')->firstOrFail();
+        RoleCategoryPermission::query()->where('role_id', $role->id)->delete();
+
+        try {
+            $service->closeBatch($team, '2026-07-01', '2026-07-31', $owner, $preview['token']);
+            $this->fail('A replay must not bypass current category grants.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('preview', $exception->errors());
+        }
+    }
+
     public function test_close_batch_is_idempotent_and_does_not_include_splits_twice(): void
     {
         $fixture = $this->settlementFixture();
@@ -126,9 +260,10 @@ class TeamSettlementCycleTest extends TestCase
         );
 
         $this->assertSame($first->id, $second->id);
-        $this->assertDatabaseCount('team_settlement_batches', 1);
-        $this->assertDatabaseCount('team_member_settlements', 2);
+        $this->assertSame(1, $fixture['team']->teamSettlementBatches()->count());
+        $this->assertSame(2, $fixture['team']->teamMemberSettlements()->count());
         $this->assertSame(3, TeamTransactionSplit::query()
+            ->where('finance_scope_id', $fixture['team']->id)
             ->where('status', TeamTransactionSplit::STATUS_INCLUDED)
             ->count());
     }
@@ -162,8 +297,8 @@ class TeamSettlementCycleTest extends TestCase
             $this->assertArrayHasKey('currency', $exception->errors());
         }
 
-        $this->assertDatabaseCount('team_settlement_batches', 0);
-        $this->assertDatabaseCount('team_member_settlements', 0);
+        $this->assertSame(0, $fixture['team']->teamSettlementBatches()->count());
+        $this->assertSame(0, $fixture['team']->teamMemberSettlements()->count());
         $this->assertSame(3, TeamTransactionSplit::query()
             ->whereIn('id', $fixture['includedSplitIds'])
             ->where('status', TeamTransactionSplit::STATUS_PENDING)->count());
@@ -179,8 +314,8 @@ class TeamSettlementCycleTest extends TestCase
         } catch (ValidationException $exception) {
             $this->assertArrayHasKey('currency', $exception->errors());
         }
-        $this->assertDatabaseCount('team_settlement_batches', 0);
-        $this->assertDatabaseCount('team_member_settlements', 0);
+        $this->assertSame(0, $fixture['team']->teamSettlementBatches()->count());
+        $this->assertSame(0, $fixture['team']->teamMemberSettlements()->count());
     }
 
     /**
@@ -205,7 +340,7 @@ class TeamSettlementCycleTest extends TestCase
         $teamService->addAcceptedMember($team, $memberA);
         $teamService->addAcceptedMember($team, $memberB);
 
-        $account = Account::create([
+        $account = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $owner->id,
             'finance_scope_id' => $team->id,
             'name' => 'Team Wallet',
@@ -257,7 +392,7 @@ class TeamSettlementCycleTest extends TestCase
         string $date,
         string $amount,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $owner->id,
             'finance_scope_id' => $team->id,
             'account_id' => $account->id,

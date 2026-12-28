@@ -115,7 +115,7 @@ class ProjectMemberManagementTest extends TestCase
         $this->assertProjectRoleMissing($member, $fixture['project'], $fixture['viewerRole']);
     }
 
-    public function test_wrong_user_expired_and_used_project_invitations_cannot_be_accepted(): void
+    public function test_wrong_user_and_expired_project_invitations_are_rejected_and_successful_accept_can_be_retried(): void
     {
         $fixture = $this->memberFixture();
         Mail::fake();
@@ -157,7 +157,7 @@ class ProjectMemberManagementTest extends TestCase
             ->assertRedirect("/projects/{$fixture['project']->code}");
         $this->actingAs($acceptedUser)
             ->post("/project-invitations/{$acceptedInvitation->plainToken}/accept")
-            ->assertForbidden();
+            ->assertRedirect("/projects/{$fixture['project']->code}");
     }
 
     public function test_unregistered_project_invitee_sets_profile_before_becoming_a_member(): void

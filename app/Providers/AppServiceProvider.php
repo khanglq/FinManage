@@ -7,6 +7,8 @@ use App\Contracts\Scopes\ScopeAccessResolver;
 use App\Contracts\Scopes\ScopeCapabilityResolver;
 use App\Infrastructure\Auth\SpatiePermissionProvider;
 use App\Services\Scopes\ConfiguredScopeAccessResolver;
+use App\Services\Scopes\BusinessClock;
+use Carbon\CarbonImmutable;
 use App\Services\Scopes\ConfiguredScopeCapabilityResolver;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
@@ -24,9 +26,13 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        $this->app->bind(\App\Services\Scopes\CurrencyChangeEngine::class, fn () => config('finmanage.currency_change_enabled', false)
+            ? new \App\Services\Scopes\ScopedCurrencyChangeEngine()
+            : new \App\Services\Scopes\DisabledCurrencyChangeEngine());
         $this->app->bind(PermissionProvider::class, SpatiePermissionProvider::class);
         $this->app->bind(ScopeCapabilityResolver::class, ConfiguredScopeCapabilityResolver::class);
         $this->app->bind(ScopeAccessResolver::class, ConfiguredScopeAccessResolver::class);
+        $this->app->scoped(BusinessClock::class, fn () => new BusinessClock(CarbonImmutable::now('UTC')));
     }
 
     /**

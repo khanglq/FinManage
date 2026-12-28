@@ -26,7 +26,7 @@ const selectedEvent = ref(null);
 const payment = ref(null);
 const typeLabels = computed(() => ({
     income: t('income', 'Thu'), expense: t('expense', 'Chi'),
-    upcoming_income: t('upcoming_income', 'Thu sắp tới'), upcoming_expense: t('upcoming_expense', 'Chi sắp tới'),
+    upcoming_income: t('upcoming_income', 'Thu dự kiến'), upcoming_expense: t('upcoming_expense', 'Chi dự kiến'),
 }));
 </script>
 
@@ -77,7 +77,7 @@ const typeLabels = computed(() => ({
                             </thead>
                             <tbody>
                                 <tr v-for="item in recent_transactions" :key="item.id">
-                                    <td>{{ String(item.transaction_date || '').slice(0, 10) }}</td>
+                                    <td>{{ String((item.type?.startsWith('upcoming_') ? item.due_date : item.transaction_date) || '').slice(0, 10) || '—' }}</td>
                                     <td>{{ item.name }}</td>
                                     <td>{{ item.sub_category?.category?.name }} / {{ item.sub_category?.name }}</td>
                                     <td class="text-end"><MoneyText :amount="item.amount" :currency="item.currency_snapshot || 'UNKNOWN'" /></td>

@@ -1,4 +1,6 @@
-﻿<script setup>
+<script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../composables/scopeDate.js';
 import AppFileInput from "../../Components/Form/AppFileInput.vue";
 import { computed, ref, watch } from 'vue';
 import { Link, router, useForm, usePage } from '@inertiajs/vue3';
@@ -24,6 +26,7 @@ import { useI18nText } from '../../i18n';
 import { usePermissions } from '../../composables/usePermissions';
 import CsvImportWizard from '../../Components/CsvImportWizard.vue';
 
+const scopePage = useScopePage();
 const props = defineProps({
     title: { type: String, default: '' },
     titleKey: { type: String, default: '' },
@@ -60,12 +63,12 @@ const basePath = computed(() => page.url.split('?')[0]);
 const typeLabels = computed(() => ({
     income: t('income', 'Thu'),
     expense: t('expense', 'Chi'),
-    upcoming_income: t('upcoming_income', 'Thu sắp tới'),
-    upcoming_expense: t('upcoming_expense', 'Chi sắp tới'),
+    upcoming_income: t('upcoming_income', 'Thu dự kiến'),
+    upcoming_expense: t('upcoming_expense', 'Chi dự kiến'),
 }));
 const statusLabels = computed(() => ({
     paid: t('paid', 'Đã thanh toán'),
-    upcoming: t('upcoming', 'Sắp tới'),
+    upcoming: t('upcoming', 'Dự kiến'),
     settled: t('status_settled', 'Đã ghi sổ'),
     pending_confirmation: t('status_pending_confirmation', 'Chờ xác nhận'),
 }));
@@ -85,7 +88,7 @@ const form = useForm({
     sub_category_id: '',
     name: '',
     amount: '',
-    transaction_date: new Date().toISOString().slice(0, 10),
+    transaction_date: scopeBusinessToday(scopePage.props.activeScope),
     due_date: '',
     reference: '',
     description: '',
@@ -99,7 +102,7 @@ const reportFilters = useForm({
     type: props.filters.type || '',
     account_id: props.filters.account_id ? String(props.filters.account_id) : '',
     sub_category_id: props.filters.sub_category_id ? String(props.filters.sub_category_id) : '',
-    currency: props.filters.currency || '',
+    currency: '',
 });
 
 
@@ -164,7 +167,7 @@ function resetEditor() {
     editingId.value = null;
     form.reset();
     form.type = initialType;
-    form.transaction_date = new Date().toISOString().slice(0, 10);
+    form.transaction_date = scopeBusinessToday(scopePage.props.activeScope);
     form.receipt = null;
     form.clearErrors();
 }
@@ -189,10 +192,10 @@ function closeFormModal() {
 function submit() {
     const url = editingId.value ? `${props.transactionBasePath}/${editingId.value}` : props.transactionBasePath;
 
-    form.transform(data => editingId.value ? { ...data, _method: 'put' } : {
-        ...data,
-        expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency,
-    })
+    form.transform(data => ({ ...data, transaction_date: data.type.startsWith('upcoming_') ? null : data.transaction_date,
+        ...(editingId.value ? { _method: 'put' } : {
+            expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency,
+        }) }))
         .post(url, {
             forceFormData: true,
             preserveScroll: true,
@@ -361,10 +364,7 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                                 testid="transaction-filter-sub-category-select"
                             />
                         </div>
-                        <div v-if="showReportTabs">
-                            <label class="form-label small" for="filter-currency">{{ t('currency', 'Tiền tệ') }}</label>
-                            <input id="filter-currency" v-model.trim="reportFilters.currency" class="form-control" maxlength="7" placeholder="VND / USD">
-                        </div>
+                        <p v-if="props.filters.currency" class="alert alert-info mb-0" role="status">{{ t('legacy_currency_filter_active').replace(':currency', props.filters.currency) }}</p>
                         <template #actions>
                             <button class="btn btn-outline-primary">{{ t('filter_data', 'Lọc dữ liệu') }}</button>
                             <button class="btn btn-light" type="button" @click="resetFilters">{{ t('clear_filters', 'Xóa lọc') }}</button>
@@ -386,7 +386,7 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                 </thead>
                 <tbody>
                     <tr v-for="item in items.data" :key="item.id">
-                        <td>{{ dateValue(item.transaction_date) }}</td>
+                        <td>{{ dateValue(item.type?.startsWith('upcoming_') ? item.due_date : item.transaction_date) || '—' }}</td>
                         <td>
                             <div class="fw-semibold">{{ item.name }}</div>
                             <div v-if="item.reference" class="small text-muted">{{ item.reference }}</div>
@@ -489,18 +489,18 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
 
             <div class="row g-3">
                 <div class="col-md-4">
-                    <FormField id="transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required>
+                    <FormField id="transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" :help="t('money_input_explanation')" required>
                         <input id="transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001" :placeholder="t('amount', 'Số tiền')">
                     </FormField>
                 </div>
-                <div class="col-md-4">
+                <div v-if="!form.type.startsWith('upcoming_')" class="col-md-4">
                     <FormField id="transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required>
                         <input id="transaction-date" v-model="form.transaction_date" class="form-control" type="date" :aria-label="t('transaction_date', 'Ngày giao dịch')">
                     </FormField>
                 </div>
-                <div class="col-md-4">
-                    <FormField id="transaction-due-date" :label="t('due_date', 'Ngày đến hạn')" :error="form.errors.due_date">
-                        <input id="transaction-due-date" v-model="form.due_date" class="form-control" type="date" :aria-label="t('due_date', 'Ngày đến hạn')">
+                <div v-else class="col-md-4">
+                    <FormField id="transaction-due-date" :label="t('planned_transaction_date')" :error="form.errors.due_date" required>
+                        <input id="transaction-due-date" v-model="form.due_date" class="form-control" type="date" :aria-label="t('planned_transaction_date')">
                     </FormField>
                 </div>
             </div>

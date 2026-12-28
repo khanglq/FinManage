@@ -9,7 +9,7 @@ test('personal calendar navigation opens the working scoped calendar', async ({ 
     await expect(nav).toHaveAttribute('href', '/personal/finance/calendar');
     await nav.click();
     await expect(page).toHaveURL(/\/personal\/finance\/calendar$/);
-    await expect(page.getByTestId('page-header')).toContainText('Lịch và khoản sắp tới');
+    await expect(page.getByTestId('page-header')).toContainText('Lịch và khoản dự kiến');
     await expect(page.getByTestId('personal-dashboard-kpis')).toHaveCount(0);
     const calendar = page.getByTestId('personal-dashboard-calendar');
     await expect(calendar).toBeVisible();
@@ -30,7 +30,7 @@ test('personal calendar navigation opens the working scoped calendar', async ({ 
 test('personal calendar quick actions preselect the correct upcoming type', async ({ page }) => {
     await login(page);
     await setLanguage(page, 'vi');
-    for (const [kind, label] of [['income', 'Thu sắp tới'], ['expense', 'Chi sắp tới']]) {
+    for (const [kind, label] of [['income', 'Thu dự kiến'], ['expense', 'Chi dự kiến']]) {
         await page.goto('/personal/finance/calendar');
         await page.getByTestId(`personal-calendar-create-${kind}`).click();
         const form = page.getByTestId('personal-transaction-form-modal');
@@ -49,12 +49,12 @@ test('personal calendar settles a newly scheduled transaction', async ({ page })
     await page.goto('/personal/finance/calendar');
     await page.getByTestId('personal-calendar-create-expense').click();
     const form = page.getByTestId('personal-transaction-form-modal');
-    await expect(form.getByTestId('personal-transaction-type-select')).toContainText('Chi sắp tới');
+    await expect(form.getByTestId('personal-transaction-type-select')).toContainText('Chi dự kiến');
     await selectAppOption(page, 'personal-transaction-account-select', 'E2E Personal Wallet 1783274405765-768');
     await selectAppOption(page, 'personal-transaction-sub-category-select', 'Lunch 1783274405765-768');
     await form.getByTestId('personal-transaction-name').fill(name);
     await form.getByTestId('personal-transaction-amount').fill('1000');
-    await form.locator('#personal-transaction-date').fill('2026-12-25');
+    await expect(form.locator('#personal-transaction-date')).toHaveCount(0);
     await form.locator('#personal-transaction-due-date').fill('2026-12-25');
     const created = page.waitForResponse(response => response.url().endsWith('/personal/finance/transactions') && response.request().method() === 'POST');
     await form.getByTestId('modal-primary-action').click();

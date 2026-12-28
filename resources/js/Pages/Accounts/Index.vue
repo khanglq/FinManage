@@ -31,7 +31,7 @@ const form = useForm({
     account_number: '',
     opening_balance: '0.000',
     type: 'cash',
-    currency: 'VND',
+    currency: page.props.activeScope?.currency || '',
     description: '',
     is_active: true,
 });
@@ -96,7 +96,7 @@ function edit(account) {
     form.account_number = account.account_number || '';
     form.opening_balance = account.opening_balance;
     form.type = account.type || 'cash';
-    form.currency = account.currency || 'VND';
+    form.currency = account.currency || '';
     form.description = account.description || '';
     form.is_active = account.is_active;
     showFormModal.value = true;
@@ -220,7 +220,7 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             <FormField id="account-number" :label="t('account_number', 'Số tài khoản')" :error="form.errors.account_number">
                 <input id="account-number" v-model="form.account_number" class="form-control" :placeholder="t('account_number', 'Số tài khoản')">
             </FormField>
-            <FormField id="account-opening-balance" :label="t('opening_balance', 'Số dư đầu kỳ')" :error="form.errors.opening_balance" required>
+            <FormField id="account-opening-balance" :label="`${t('opening_balance', 'Số dư đầu kỳ')}`" :error="form.errors.opening_balance" required>
                 <input id="account-opening-balance" v-model="form.opening_balance" class="form-control" type="number" step="0.001" :placeholder="t('opening_balance', 'Số dư đầu kỳ')">
             </FormField>
             <div class="row g-3">
@@ -236,9 +236,8 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                     </FormField>
                 </div>
                 <div class="col-md-5">
-                    <FormField id="account-currency" :label="t('currency', 'Tiền tệ')" :error="form.errors.currency">
-                        <input id="account-currency" v-model="form.currency" class="form-control text-uppercase" maxlength="3" placeholder="VND">
-                    </FormField>
+                    <div class="form-text" data-testid="account-currency">{{ t('currency') }} <strong>{{ form.currency || t('currency_unknown') }}</strong></div>
+                    <p v-if="form.errors.currency" class="text-danger mb-0" role="alert">{{ form.errors.currency }}</p>
                 </div>
             </div>
             <FormField id="account-description" :label="t('notes', 'Ghi chú')" :error="form.errors.description">

@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday, scopeMonthStart, formatScopeInstant, scopeInstantDate } from '../../../composables/scopeDate.js';
 import { computed, nextTick, ref, watch } from 'vue';
 import axios from 'axios';
 import { router, useForm } from '@inertiajs/vue3';
@@ -14,6 +16,7 @@ import EmptyState from '../../../Components/Ui/EmptyState.vue';
 import StatusBadge from '../../../Components/Ui/StatusBadge.vue';
 import { useI18nText } from '../../../i18n';
 
+const scopePage = useScopePage();
 const props = defineProps({
     team: { type: Object, required: true },
     batches: { type: Array, default: () => [] },
@@ -26,6 +29,7 @@ const props = defineProps({
     can_manage: { type: Boolean, default: false },
     can_confirm: { type: Boolean, default: false },
     current_user_id: { type: Number, required: true },
+    personal_settings_version: { type: Number, required: true },
 });
 const { t } = useI18nText();
 const showCloseModal = ref(false);
@@ -41,10 +45,69 @@ const adjustingSettlement = ref(null);
 const rejectForm = useForm({ reason: '' });
 const adjustmentForm = useForm({ idempotency_key: '', amount: '', reason: '' });
 const closeForm = useForm({
-    period_start: new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10),
-    period_end: new Date().toISOString().slice(0, 10),
+    period_start: scopeMonthStart(scopePage.props.activeScope),
+    period_end: scopeBusinessToday(scopePage.props.activeScope),
+    date_resolutions: {},
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion,
     expected_preview: '',
 });
+const dateChoices = ref({
+    period_start: { time: '00:00', candidates: [], message: '', loading: false },
+    period_end: { time: '00:00', candidates: [], message: '', loading: false },
+});
+
+function resetDateChoice(field) {
+    const choices = { ...closeForm.date_resolutions };
+    delete choices[field];
+    closeForm.date_resolutions = choices;
+    dateChoices.value[field] = { time: '00:00', candidates: [], message: '', loading: false };
+    settlementPreview.value = null;
+    closeForm.expected_preview = '';
+}
+
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = closeForm[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    const choices = { ...closeForm.date_resolutions };
+    delete choices[field];
+    closeForm.date_resolutions = choices;
+    settlementPreview.value = null;
+    closeForm.expected_preview = '';
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const { data } = await axios.get(`/teams/${encodeURIComponent(props.team.code)}/settlements/date-resolution`, {
+            params: { date, time, scope_settings_version: closeForm.scope_settings_version },
+        });
+        if (dateChoices.value[field] !== state || closeForm[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!data.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (data.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!data.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = data.candidates;
+            state.message = t(data.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch (error) {
+        state.message = error.response?.data?.errors?.scope_settings_version?.[0] || error.response?.data?.errors?.time?.[0] || t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(field, offset) {
+    closeForm.date_resolutions = { ...closeForm.date_resolutions, [field]: { time: `${dateChoices.value[field].time}:00`, offset_seconds: Number(offset) } };
+    settlementPreview.value = null;
+    closeForm.expected_preview = '';
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const paymentForm = useForm({
     idempotency_key: '',
     amount: '',
@@ -52,8 +115,12 @@ const paymentForm = useForm({
     team_sub_category_id: '',
     personal_account_id: '',
     personal_sub_category_id: '',
-    paid_at: new Date().toISOString().slice(0, 10),
+    paid_at: scopeBusinessToday(scopePage.props.activeScope),
+    date_resolutions: {},
     note: '',
+    exchange_rate: '',
+    scope_settings_version: null,
+    linked_settings_version: null,
 });
 const teamAccountOptions = computed(() => props.team_accounts.map((item) => ({ value: String(item.id), label: `${item.name} (${item.currency || t('currency_unknown', 'Tiền tệ chưa xác định')})` })));
 const teamCategoryOptions = computed(() => props.team_income_sub_categories.map((item) => ({ value: String(item.id), label: `${item.category?.name || ''} / ${item.name}` })));
@@ -69,14 +136,17 @@ watch(() => [closeForm.period_start, closeForm.period_end], () => {
 
 async function loadPreview(compare = false) {
     const previous = settlementPreview.value;
-    const period = { period_start: closeForm.period_start, period_end: closeForm.period_end };
+    const period = { period_start: closeForm.period_start, period_end: closeForm.period_end, scope_settings_version: closeForm.scope_settings_version,
+        date_resolutions: { ...closeForm.date_resolutions } };
+    const choicesVersion = JSON.stringify(period.date_resolutions);
     previewLoading.value = true;
     closeForm.clearErrors();
     try {
         const { data } = await axios.get(`/teams/${encodeURIComponent(props.team.code)}/settlements/preview`, {
             params: period,
         });
-        if (!showCloseModal.value || closeForm.period_start !== period.period_start || closeForm.period_end !== period.period_end) return;
+        if (!showCloseModal.value || closeForm.period_start !== period.period_start || closeForm.period_end !== period.period_end
+            || JSON.stringify(closeForm.date_resolutions) !== choicesVersion) return;
         if (compare && previous) {
             const before = new Map(previous.items.map((item) => [item.id, item]));
             const after = new Map(data.items.map((item) => [item.id, item]));
@@ -107,6 +177,8 @@ function closePreviewModal() {
     previewChanges.value = [];
     previewWasChanged.value = false;
     closeForm.expected_preview = '';
+    resetDateChoice('period_start');
+    resetDateChoice('period_end');
     closeForm.clearErrors();
 }
 
@@ -127,7 +199,9 @@ function openPayment(settlement) {
     paymentForm.reset();
     paymentForm.idempotency_key = crypto.randomUUID();
     paymentForm.amount = settlement.available_amount;
-    paymentForm.paid_at = new Date().toISOString().slice(0, 10);
+    paymentForm.paid_at = scopeBusinessToday(scopePage.props.activeScope);
+    paymentForm.scope_settings_version = scopePage.props.activeScope?.settingsVersion;
+    paymentForm.linked_settings_version = props.personal_settings_version;
 }
 
 function submitPayment() {
@@ -223,30 +297,47 @@ function confirmPendingAction() {
                                 <td>{{ settlement.member?.name }}</td>
                                 <td>
                                     {{ String(settlement.batch?.period_start).slice(0, 10) }} - {{ String(settlement.batch?.period_end).slice(0, 10) }}
-                                    <div v-if="settlement.batch?.closed_at" class="small text-muted">{{ t('settlement_closed_at', 'Chốt lúc') }}: {{ new Date(settlement.batch.closed_at).toLocaleString() }}</div>
+                                    <div v-if="settlement.batch?.closed_at" class="small text-muted">{{ t('settlement_closed_at', 'Chốt lúc') }}: {{ formatScopeInstant(settlement.batch.closed_at, scopePage.props.activeScope, scopePage.props.app?.language === 'en' ? 'en-US' : 'vi-VN') }}</div>
                                     <details v-if="settlement.visible_splits?.length" class="small mt-1">
                                         <summary>{{ t('settlement_visible_allocations', 'Các khoản phân bổ có thể xem') }}</summary>
                                         <div v-for="split in settlement.visible_splits" :key="split.id">{{ split.transaction_name }} · {{ split.transaction_date }}: <MoneyText :amount="split.amount" :currency="settlement.currency" /></div>
+                                    </details>
+                                    <details v-if="settlement.timezone_history?.length" class="small mt-1" :data-testid="`settlement-timezone-history-${settlement.id}`">
+                                        <summary>{{ t('settlement_timezone_history') }}</summary>
+                                        <div v-for="item in settlement.timezone_history" :key="item.run_id" class="border rounded p-2 mt-2">
+                                            <div>{{ t('settlement_timezone_history_context') }}: {{ item.period_start }} - {{ item.period_end }} · {{ item.timezone }}</div>
+                                            <div>{{ t('settlement_original_due', 'Nợ gốc') }}: <MoneyText :amount="item.amount_due" :currency="item.currency" /></div>
+                                            <div>{{ t('amount_due', 'Phải trả') }}: <MoneyText :amount="item.effective_due" :currency="item.currency" /> · {{ t('amount_paid', 'Đã xác nhận') }}: <MoneyText :amount="item.amount_paid" :currency="item.currency" /></div>
+                                            <div v-for="split in item.visible_splits" :key="`split-${split.id}`">{{ t('settlement_visible_allocations', 'Các khoản phân bổ có thể xem') }} #{{ split.id }}: <MoneyText :amount="split.amount" :currency="item.currency" /></div>
+                                            <div v-for="adjustment in item.adjustments" :key="`adjustment-${adjustment.id}`">{{ t('settlement_adjustments', 'Điều chỉnh') }}: <MoneyText :amount="adjustment.amount" :currency="item.currency" /> · {{ adjustment.reason }}</div>
+                                            <div v-for="payment in item.payments" :key="`payment-${payment.id}`">{{ t('payment', 'Thanh toán') }} #{{ payment.id }}: <MoneyText :amount="payment.amount" :currency="item.currency" /> · {{ t('status_' + payment.status, payment.status) }}</div>
+                                        </div>
                                     </details>
                                 </td>
                                 <td class="text-end"><MoneyText :amount="settlement.effective_due" :currency="settlement.currency" />
                                     <details v-if="settlement.adjustments?.length" class="small mt-1">
                                         <summary>{{ t('settlement_adjustments', 'Điều chỉnh') }}</summary>
                                         <div>{{ t('settlement_original_due', 'Nợ gốc') }}: <MoneyText :amount="settlement.amount_due" :currency="settlement.currency" /></div>
-                                        <div v-for="item in settlement.adjustments" :key="item.id"><MoneyText :amount="item.amount" :currency="settlement.currency" /> · {{ item.reason }} · {{ item.approver_name }} · {{ String(item.created_at).slice(0, 10) }}</div>
+                                        <div v-for="item in settlement.adjustments" :key="item.id"><MoneyText :amount="item.amount" :currency="settlement.currency" /> · {{ item.reason }} · {{ item.approver_name }} · {{ formatScopeInstant(item.created_at, scopePage.props.activeScope, scopePage.props.app?.language === 'en' ? 'en-US' : 'vi-VN') }}</div>
                                     </details>
                                 </td>
                                 <td class="text-end"><MoneyText :amount="settlement.amount_paid" :currency="settlement.currency" /></td>
                                 <td><StatusBadge :tone="settlement.status === 'paid' ? 'success' : settlement.status === 'partial' ? 'warning' : 'info'">{{ t('status_' + settlement.status, settlement.status) }}</StatusBadge></td>
                                 <td class="text-end">
-                                    <button v-if="settlement.member_user_id === current_user_id && settlement.status !== 'paid'" class="btn btn-sm btn-primary" type="button" data-testid="team-settlement-pay" @click="openPayment(settlement)">
+                                    <button v-if="scopePage.props.activeScope?.writable !== false && settlement.member_user_id === current_user_id && settlement.status !== 'paid'" class="btn btn-sm btn-primary" type="button" data-testid="team-settlement-pay" @click="openPayment(settlement)">
                                         <CreditCard :size="15" />
                                     </button>
                                     <button v-if="can_manage" class="btn btn-sm btn-outline-secondary ms-1" type="button" :data-testid="`team-settlement-adjust-${settlement.id}`" @click="openAdjustment(settlement)">{{ t('adjust', 'Điều chỉnh') }}</button>
                                 </td>
                             </tr>
                             <tr v-for="payment in settlement.payments" :key="payment.id" class="table-light">
-                                <td colspan="2" class="small">{{ t('payment', 'Thanh toán') }} #{{ payment.id }} · {{ String(payment.paid_at).slice(0, 10) }}</td>
+                                <td colspan="2" class="small">{{ t('payment', 'Thanh toán') }} #{{ payment.id }} · {{ scopeInstantDate(payment.paid_at, scopePage.props.activeScope) }}
+                                    <div v-if="payment.original_manual_rate" class="text-muted mt-1">
+                                        {{ t('settlement_original_rate') }}: 1 {{ payment.original_manual_rate.personal_currency }} = {{ payment.original_manual_rate.rate }} {{ payment.original_manual_rate.team_currency }}
+                                        <br>{{ t('settlement_original_amounts') }}: <MoneyText :amount="payment.original_manual_rate.personal_amount" :currency="payment.original_manual_rate.personal_currency" /> → <MoneyText :amount="payment.original_manual_rate.team_amount" :currency="payment.original_manual_rate.team_currency" />
+                                        <br>{{ t('settlement_rate_components_help') }}
+                                    </div>
+                                </td>
                                 <td class="text-end"><MoneyText :amount="payment.amount" :currency="payment.currency" /></td>
                                 <td colspan="2"><StatusBadge :tone="payment.status === 'confirmed' ? 'success' : payment.status === 'rejected' ? 'danger' : 'warning'">{{ t('status_' + payment.status, payment.status) }}</StatusBadge></td>
                                 <td class="text-end">
@@ -274,18 +365,22 @@ function confirmPendingAction() {
         </ContentCard>
 
         <FormModalShell :show="showCloseModal" :title="t('close_settlement_cycle', 'Chốt kỳ quyết toán')" :guard-form="closeForm" :processing="closeForm.processing || previewLoading" :submit-text="settlementPreview ? t('close_cycle', 'Chốt kỳ') : t('preview', 'Xem trước')" testid="team-close-settlement-modal" @close="closePreviewModal" @submit="closeBatch">
+            <div v-if="closeForm.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ closeForm.errors.scope_settings_version }}</div>
             <div v-if="closeForm.errors.currency" class="alert alert-warning" role="alert">{{ closeForm.errors.currency }}</div>
             <div v-if="closeForm.errors.preview" class="alert alert-warning" role="alert">{{ closeForm.errors.preview }}</div>
             <div class="row g-3">
-                <div class="col-md-6"><FormField id="settlement-period-start" :label="t('period_start', 'Từ ngày')" :error="closeForm.errors.period_start" required><input id="settlement-period-start" v-model="closeForm.period_start" class="form-control" type="date"></FormField></div>
-                <div class="col-md-6"><FormField id="settlement-period-end" :label="t('period_end', 'Đến ngày')" :error="closeForm.errors.period_end" required><input id="settlement-period-end" v-model="closeForm.period_end" class="form-control" type="date"></FormField></div>
+                <div class="col-md-6"><FormField id="settlement-period-start" :label="t('period_start', 'Từ ngày')" :error="closeForm.errors.period_start" required><input id="settlement-period-start" v-model="closeForm.period_start" class="form-control" type="date" @input="resetDateChoice('period_start')"></FormField></div>
+                <div class="col-md-6"><FormField id="settlement-period-end" :label="t('period_end', 'Đến ngày')" :error="closeForm.errors.period_end" required><input id="settlement-period-end" v-model="closeForm.period_end" class="form-control" type="date" @input="resetDateChoice('period_end')"></FormField></div>
+            </div>
+            <div v-for="field in ['period_start', 'period_end']" :key="field">
+
             </div>
             <div v-if="settlementPreview" class="border rounded p-3" data-testid="team-settlement-preview">
                 <div class="d-flex flex-wrap justify-content-between gap-2 mb-2">
                     <strong>{{ t('settlement_preview', 'Xem trước kỳ quyết toán') }}</strong>
                     <span>{{ t('total', 'Tổng') }}: <MoneyText :amount="settlementPreview.total" :currency="settlementPreview.currency" /></span>
                 </div>
-                <div class="small text-muted mb-2">{{ t('settlement_preview_at', 'Dữ liệu lúc xem trước') }}: {{ new Date(settlementPreview.generated_at).toLocaleString() }}</div>
+                <div class="small text-muted mb-2">{{ t('settlement_preview_at', 'Dữ liệu lúc xem trước') }}: {{ formatScopeInstant(settlementPreview.generated_at, scopePage.props.activeScope, scopePage.props.app?.language === 'en' ? 'en-US' : 'vi-VN') }}</div>
                 <div v-if="previewWasChanged" class="alert alert-warning" role="alert" data-testid="team-settlement-preview-changes">
                     <div>{{ t('settlement_preview_review_changes', 'Các khoản sau đã thay đổi. Kiểm tra lại trước khi chốt.') }}</div>
                     <ul class="mb-0 mt-2">
@@ -307,12 +402,18 @@ function confirmPendingAction() {
         </FormModalShell>
 
         <FormModalShell :show="Boolean(payingSettlement)" :title="t('pay_settlement', 'Thanh toán khoản quyết toán')" :guard-form="paymentForm" :processing="paymentForm.processing" :submit-text="t('submit_payment', 'Gửi thanh toán')" testid="team-settlement-payment-modal" @close="payingSettlement = null" @submit="submitPayment">
+            <div v-if="paymentForm.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ paymentForm.errors.scope_settings_version }}</div>
             <div v-if="paymentForm.errors.team" class="alert alert-warning" role="alert">{{ paymentForm.errors.team }}</div>
             <FormField id="settlement-payment-amount" :label="t('amount', 'Số tiền')" :error="paymentForm.errors.amount" required><input id="settlement-payment-amount" v-model="paymentForm.amount" class="form-control" type="number" step="0.001" data-testid="team-settlement-payment-amount"></FormField>
+            <FormField v-if="payingSettlement?.requires_manual_rate" id="settlement-exchange-rate" :label="t('settlement_exchange_rate')" :error="paymentForm.errors.exchange_rate || paymentForm.errors.rate" required>
+                <p class="small text-muted">{{ t('settlement_exchange_rate_help') }} (1 {{ payingSettlement.personal_currency }} = ? {{ payingSettlement.currency }})</p>
+                <input id="settlement-exchange-rate" v-model="paymentForm.exchange_rate" type="text" inputmode="decimal" class="form-control" data-testid="team-settlement-exchange-rate">
+            </FormField>
             <FormField id="settlement-team-account" :label="t('team_receiving_account', 'Tài khoản team nhận')" :error="paymentForm.errors.team_account_id" required><AppSelect id="settlement-team-account" v-model="paymentForm.team_account_id" :options="teamAccountOptions" searchable testid="settlement-team-account-select" /></FormField>
             <FormField id="settlement-team-category" :label="t('team_income_category', 'Phân loại thu của team')" :error="paymentForm.errors.team_sub_category_id" required><AppSelect id="settlement-team-category" v-model="paymentForm.team_sub_category_id" :options="teamCategoryOptions" searchable testid="settlement-team-category-select" /></FormField>
             <FormField id="settlement-personal-account" :label="t('personal_payment_account', 'Tài khoản cá nhân thanh toán')" :error="paymentForm.errors.personal_account_id" required><AppSelect id="settlement-personal-account" v-model="paymentForm.personal_account_id" :options="personalAccountOptions" searchable testid="settlement-personal-account-select" /></FormField>
             <FormField id="settlement-personal-category" :label="t('personal_expense_category', 'Phân loại chi cá nhân')" :error="paymentForm.errors.personal_sub_category_id" required><AppSelect id="settlement-personal-category" v-model="paymentForm.personal_sub_category_id" :options="personalCategoryOptions" searchable testid="settlement-personal-category-select" /></FormField>
+            <div v-if="paymentForm.errors.paid_at" class="text-danger" role="alert">{{ paymentForm.errors.paid_at }}</div>
         </FormModalShell>
 
         <FormModalShell :show="Boolean(rejectingPayment)" :title="t('reject_settlement_payment', 'Từ chối khoản thanh toán')" :guard-form="rejectForm" :processing="rejectForm.processing" :submit-text="t('reject', 'Từ chối')" testid="team-payment-reject-modal" @close="rejectingPayment = null" @submit="submitRejection">

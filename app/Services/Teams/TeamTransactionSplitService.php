@@ -12,6 +12,7 @@ use App\Models\Transaction;
 use App\Models\User;
 use App\Services\Finance\MoneyAmountPrecision;
 use App\Services\Finance\TransactionCurrencyReader;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -31,7 +32,7 @@ final class TeamTransactionSplitService
     {
         $team = $this->teamForTransaction($transaction);
 
-        return DB::transaction(function () use ($transaction, $team, $input, $actor): Collection {
+        return app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($transaction, $team, $input, $actor): Collection {
             $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
             $this->authorizeManagement($team, $actor);
             $lockedTransaction = Transaction::query()->lockForUpdate()->findOrFail($transaction->id);
@@ -49,13 +50,16 @@ final class TeamTransactionSplitService
                 ]);
             }
 
-            if (! filter_var($input['enabled'] ?? false, FILTER_VALIDATE_BOOL)) {
-                TeamTransactionSplit::query()
-                    ->where('transaction_id', $lockedTransaction->id)
-                    ->delete();
+            $before = $existing->where('status', '!=', TeamTransactionSplit::STATUS_SUPERSEDED);
+            $protected = $existing->isNotEmpty() && \Illuminate\Support\Facades\Schema::hasTable('team_split_currency_bases')
+                ? DB::table('team_split_currency_bases')->whereIn('split_id', $existing->modelKeys())
+                    ->orderBy('id')->lockForUpdate()->pluck('split_id')->flip()
+                : collect();
 
-                if ($existing->isNotEmpty()) {
-                    $this->recordRevision($lockedTransaction, $actor, 'disable', $existing, new Collection);
+            if (! filter_var($input['enabled'] ?? false, FILTER_VALIDATE_BOOL)) {
+                if ($before->isNotEmpty()) {
+                    $this->retireRemoved($before, [], $protected);
+                    $this->recordRevision($lockedTransaction, $actor, 'disable', $before, new Collection);
                 }
 
                 return new Collection;
@@ -97,49 +101,74 @@ final class TeamTransactionSplitService
                 ? $this->equalAmounts($transactionAmount, $participantIds, (int) $lockedTransaction->created_by_user_id, $unitFactor)
                 : $this->customAmounts($participantIds, (array) ($input['amounts'] ?? []), $transactionAmount, $currency);
 
-            TeamTransactionSplit::query()
-                ->where('transaction_id', $lockedTransaction->id)
-                ->delete();
+            $this->retireRemoved($before, $participantIds, $protected);
+            $byMember = $existing->keyBy('member_user_id');
 
             foreach ($participantIds as $index => $memberUserId) {
+                $amount = $this->formatMinorUnits($amounts[$index]);
+                $prior = $byMember->get($memberUserId);
+                if ($prior && $protected->has($prior->id)) {
+                    // The unique transaction/member pair owns a stable ID. A replacement
+                    // starts an independent obligation, never a continuation of its FX chain.
+                    if ($prior->status !== TeamTransactionSplit::STATUS_PENDING || $prior->amount !== $amount) {
+                        TeamTransactionSplit::query()->whereKey($prior->id)->update([
+                            'amount' => $amount, 'status' => TeamTransactionSplit::STATUS_PENDING,
+                            'currency_generation' => $prior->currency_generation + 1,
+                            'created_by_user_id' => $actor->id, 'note' => null,
+                        ]);
+                    }
+                    continue;
+                }
                 TeamTransactionSplit::query()->create([
                     'transaction_id' => $lockedTransaction->id,
                     'finance_scope_id' => $team->id,
                     'member_user_id' => $memberUserId,
-                    'amount' => $this->formatMinorUnits($amounts[$index]),
+                    'amount' => $amount,
                     'status' => TeamTransactionSplit::STATUS_PENDING,
                     'created_by_user_id' => $actor->id,
                 ]);
             }
 
-            $replacement = TeamTransactionSplit::query()
-                ->where('transaction_id', $lockedTransaction->id)
-                ->orderBy('id')
-                ->get();
-            $this->recordRevision($lockedTransaction, $actor, 'replace', $existing, $replacement);
+            $replacement = $lockedTransaction->teamSplits()->get();
+            $this->recordRevision($lockedTransaction, $actor, 'replace', $before, $replacement);
 
             return $replacement;
         });
+    }
+
+    private function retireRemoved(Collection $before, array $participants, \Illuminate\Support\Collection $protected): void
+    {
+        // Preserve normal replacement semantics for rows without conversion history.
+        $replaceable = $before->reject(fn ($row) => $protected->has($row->id));
+        if ($replaceable->isNotEmpty()) {
+            TeamTransactionSplit::query()->whereKey($replaceable->modelKeys())->delete();
+        }
+        $retired = $before->filter(fn ($row) => $protected->has($row->id)
+            && ! in_array((int) $row->member_user_id, $participants, true));
+        if ($retired->isNotEmpty()) {
+            TeamTransactionSplit::query()->whereKey($retired->modelKeys())
+                ->update(['status' => TeamTransactionSplit::STATUS_SUPERSEDED]);
+        }
     }
 
     public function waive(TeamTransactionSplit $split, User $actor, ?string $note = null): TeamTransactionSplit
     {
         $team = $this->teamForTransaction($split->transaction()->firstOrFail());
 
-        return DB::transaction(function () use ($team, $split, $actor, $note): TeamTransactionSplit {
+        return app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($team, $split, $actor, $note): TeamTransactionSplit {
             $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
             $this->authorizeManagement($team, $actor);
             $transaction = Transaction::query()->lockForUpdate()->findOrFail($split->transaction_id);
             $currency = app(TransactionCurrencyReader::class)->resolve($transaction);
             app(TeamCurrencyGuard::class)->assertWritable($team, $currency, 'transaction');
-            $before = TeamTransactionSplit::query()->where('transaction_id', $transaction->id)->lockForUpdate()->orderBy('id')->get();
+            $before = $transaction->teamSplits()->lockForUpdate()->get();
             $current = $before->firstWhere('id', $split->id);
             if (! $current || $current->status !== TeamTransactionSplit::STATUS_PENDING) {
                 throw ValidationException::withMessages(['split' => __('lang.split_waive_pending_only')]);
             }
             $before = $before->map(fn (TeamTransactionSplit $item): TeamTransactionSplit => clone $item);
             $current->update(['status' => TeamTransactionSplit::STATUS_WAIVED, 'note' => $note]);
-            $after = TeamTransactionSplit::query()->where('transaction_id', $transaction->id)->orderBy('id')->get();
+            $after = $transaction->teamSplits()->get();
             $this->recordRevision($transaction, $actor, 'waive', $before, $after);
             return $current->refresh();
         });
@@ -153,6 +182,7 @@ final class TeamTransactionSplitService
             'id' => $item->id,
             'member_user_id' => $item->member_user_id,
             'member_name' => $item->member?->name,
+            'currency_generation' => $item->currency_generation ?? 1,
             'amount' => $item->amount,
             'status' => $item->status,
             'note' => $item->note,
@@ -173,17 +203,19 @@ final class TeamTransactionSplitService
 
     public function voidPendingSplits(Transaction $transaction, User $actor): void
     {
-        $before = $transaction->teamSplits()->lockForUpdate()->orderBy('id')->get();
-        if ($before->contains('status', TeamTransactionSplit::STATUS_INCLUDED)) {
-            throw ValidationException::withMessages(['transaction' => __('lang.team_void_included_split')]);
-        }
-        if (! $before->contains('status', TeamTransactionSplit::STATUS_PENDING)) {
-            return;
-        }
-        $transaction->teamSplits()->where('status', TeamTransactionSplit::STATUS_PENDING)
-            ->update(['status' => TeamTransactionSplit::STATUS_VOIDED]);
-        $after = $transaction->teamSplits()->orderBy('id')->get();
-        $this->recordRevision($transaction, $actor, 'void', $before, $after);
+        app(ScopeWriteFence::class)->run([(int) $transaction->finance_scope_id], function () use ($transaction, $actor): void {
+            $before = $transaction->teamSplits()->lockForUpdate()->orderBy('id')->get();
+            if ($before->contains('status', TeamTransactionSplit::STATUS_INCLUDED)) {
+                throw ValidationException::withMessages(['transaction' => __('lang.team_void_included_split')]);
+            }
+            if (! $before->contains('status', TeamTransactionSplit::STATUS_PENDING)) {
+                return;
+            }
+            $transaction->teamSplits()->where('status', TeamTransactionSplit::STATUS_PENDING)
+                ->update(['status' => TeamTransactionSplit::STATUS_VOIDED]);
+            $after = $transaction->teamSplits()->orderBy('id')->get();
+            $this->recordRevision($transaction, $actor, 'void', $before, $after);
+        });
     }
 
     private function teamForTransaction(Transaction $transaction): FinanceScope

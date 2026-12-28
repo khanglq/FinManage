@@ -24,6 +24,28 @@ use Inertia\Response;
 
 final class OrganizationBudgetController extends Controller
 {
+    public function dateResolution(Request $request, FinanceScope $organization): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'], 'time' => ['required', 'date_format:H:i:s'],
+            'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        return $this->write($request, $organization, 'budgets.view', function (FinanceScope $scope) use ($data) {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $data['scope_settings_version']);
+            try {
+                $zone = (string) $scope->business_timezone;
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        });
+    }
+
     public function index(Request $request, FinanceScope $organization, CategoryScopeService $categories): Response
     {
         $member = FinanceScopeMember::where('finance_scope_id', $organization->id)->where('user_id', $request->user()->id)->where('status', 'active')->exists();
@@ -50,6 +72,7 @@ final class OrganizationBudgetController extends Controller
     public function store(Request $request, FinanceScope $organization): RedirectResponse
     {
         $this->write($request, $organization, 'budgets.create', function (FinanceScope $scope) use ($request): void {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $request->input('scope_settings_version'));
             $data = $this->validatedData($request);
             $id = (int) $data['sub_category_id'];
             $this->lockCategory($request, $scope, [$id]);
@@ -57,9 +80,10 @@ final class OrganizationBudgetController extends Controller
             app(BudgetCategoryGuard::class)->assertAssignable($id, null, 'sub_category_id');
             $period = Carbon::parse($data['period_start'])->startOfMonth()->toDateString();
             $key = Budget::scopeKeyFor(null, $id);
-            $budget = Budget::withTrashed()->whereDate('period_start', $period)->where('scope_key', $key)->lockForUpdate()->first();
+            $budget = Budget::withTrashed()->where('finance_scope_id', $scope->id)->forPeriodMonth($period)->where('sub_category_id', $id)->lockForUpdate()->first();
             if ($budget && ((int) $budget->finance_scope_id !== (int) $scope->id || ! $budget->trashed())) $this->duplicate();
-            if (! $budget) $budget = new Budget(['created_by_user_id' => $request->user()->id, 'period_start' => $period, 'scope_key' => $key]);
+            if (! $budget) $budget = new Budget(['finance_scope_id' => $scope->id, 'created_by_user_id' => $request->user()->id, 'period_start' => $period, 'scope_key' => $key]);
+            else $period = $budget->period_start->toDateString();
             if ($budget->trashed()) {
                 app(BudgetProgress::class)->currencyForWrite($budget, $data['currency_snapshot'] ?? null, $data['amount']);
                 $budget->restore();
@@ -67,7 +91,7 @@ final class OrganizationBudgetController extends Controller
             $budget->fill(['finance_scope_id' => $scope->id, 'project_id' => null, 'sub_category_id' => $id,
                 'scope_key' => $key, 'period_start' => $period, 'amount' => $data['amount'],
                 'currency_snapshot' => app(BudgetProgress::class)->currencyForWrite($budget, $data['currency_snapshot'] ?? null, $data['amount']),
-                'is_active' => $data['is_active'] ?? true])->save();
+                'is_active' => $data['is_active'] ?? true])->chooseDateResolutions($data['date_resolutions'] ?? [])->save();
         });
         return back()->with('success', __('lang.budget_created'));
     }
@@ -75,6 +99,7 @@ final class OrganizationBudgetController extends Controller
     public function update(Request $request, FinanceScope $organization, Budget $budget): RedirectResponse
     {
         $this->write($request, $organization, 'budgets.update', function (FinanceScope $scope) use ($request, $budget): void {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $request->input('scope_settings_version'));
             $data = $this->validatedData($request);
             $id = (int) $data['sub_category_id'];
             abort_unless((int) $budget->finance_scope_id === (int) $scope->id && $budget->project_id === null, 404);
@@ -87,10 +112,10 @@ final class OrganizationBudgetController extends Controller
             $categories->authorizeSubCategory($request->user(), (int) $budget->sub_category_id, $context);
             $categories->assertAllowsCommonSubCategory($request->user(), $context, $id);
             app(BudgetCategoryGuard::class)->assertAssignable($id, (int) $budget->sub_category_id, 'sub_category_id');
-            $period = Carbon::parse($data['period_start'])->startOfMonth()->toDateString();
+            $period = $budget->periodStartForEdit($data['period_start']);
             $key = Budget::scopeKeyFor(null, $id);
-            if (Budget::withTrashed()->whereKeyNot($budget->id)->whereDate('period_start', $period)->where('scope_key', $key)->exists()) $this->duplicate();
-            $budget->update(['sub_category_id' => $id, 'scope_key' => $key, 'period_start' => $period, 'amount' => $data['amount'],
+            if (Budget::withTrashed()->where('finance_scope_id', $scope->id)->whereKeyNot($budget->id)->forPeriodMonth($period)->where('sub_category_id', $id)->exists()) $this->duplicate();
+            $budget->chooseDateResolutions($data['date_resolutions'] ?? [])->update(['sub_category_id' => $id, 'scope_key' => $key, 'period_start' => $period, 'amount' => $data['amount'],
                 'currency_snapshot' => app(BudgetProgress::class)->currencyForWrite($budget, $data['currency_snapshot'] ?? null, $data['amount']),
                 'is_active' => $data['is_active'] ?? true]);
         });
@@ -115,7 +140,9 @@ final class OrganizationBudgetController extends Controller
     {
         return DB::transaction(function () use ($request, $organization, $permission, $callback) {
             if (DB::getDriverName() === 'sqlite') DB::table('finance_scopes')->where('id', $organization->id)->update(['id' => DB::raw('id')]);
-            return $callback(app(OrganizationMemberAccessGuard::class)->lock($request->user(), $organization, $permission));
+            return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $organization->id],
+                fn () => $callback(app(OrganizationMemberAccessGuard::class)->lock($request->user(), $organization, $permission)),
+                didWrite: static fn (): bool => false);
         });
     }
 
@@ -134,7 +161,10 @@ final class OrganizationBudgetController extends Controller
     {
         return $request->validate(['sub_category_id' => ['required', 'integer', 'exists:sub_categories,id'], 'period_start' => ['required', 'date'],
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'], 'currency_snapshot' => ['nullable', 'string', 'in:VND,USD'],
-            'is_active' => ['sometimes', 'boolean']]);
+            'is_active' => ['sometimes', 'boolean'], 'date_resolutions' => ['sometimes', 'array:period_start'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
     }
 
     private function duplicate(): never

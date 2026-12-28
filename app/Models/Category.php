@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\HasFinanceScope;
+use App\Models\Concerns\HasScopeWriteFence;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -11,6 +12,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 class Category extends Model
 {
     use HasFinanceScope;
+    use HasScopeWriteFence;
     use SoftDeletes;
 
     protected $fillable = [

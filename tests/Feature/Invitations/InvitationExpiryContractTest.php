@@ -27,6 +27,150 @@ class InvitationExpiryContractTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_expired_project_invitation_defers_status_write_while_project_or_parent_is_changing(): void
+    {
+        foreach (['project', 'parent'] as $changing) {
+            $owner = User::factory()->create();
+            $project = \Tests\Support\ProjectFixture::create([
+                'created_by_user_id' => $owner->id, 'name' => 'Expiry '.$changing, 'code' => 'EXPIRY-FENCE-'.$changing,
+            ])->refresh();
+            $scope = $project->financeScope;
+            $parent = FinanceScope::findOrFail($scope->parent_scope_id);
+            $token = 'expiry-fence-'.$changing;
+            $invitation = FinanceScopeInvitation::create([
+                'finance_scope_id' => $scope->id, 'email' => $changing.'@example.test', 'status' => 'pending',
+                'token_hash' => Hash::make($token), 'token_digest' => hash('sha256', $token), 'expires_at' => now()->subMinute(),
+            ]);
+            $target = $changing === 'project' ? $scope : $parent;
+            $run = DB::table('migration_runs')->insertGetId(['run_key' => 'expiry-'.$changing, 'run_type' => 'timezone',
+                'status' => 'applying', 'rule_version' => '1', 'scope_id' => $target->id, 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('finance_scopes')->where('id', $target->id)->update(['active_change_id' => $run]);
+            $revisions = [$parent->fresh()->data_revision, $scope->fresh()->data_revision];
+
+            try {
+                app(ProjectInvitationService::class)->resolve($token);
+                $this->fail('An expired invitation must not be accepted.');
+            } catch (AuthorizationException) {
+                $this->assertSame('pending', $invitation->fresh()->status);
+                $this->assertSame($revisions, [$parent->fresh()->data_revision, $scope->fresh()->data_revision]);
+            }
+
+            DB::table('finance_scopes')->where('id', $target->id)->update(['active_change_id' => null]);
+            try {
+                app(ProjectInvitationService::class)->resolve($token);
+                $this->fail('An expired invitation must not become valid after the fence is released.');
+            } catch (AuthorizationException) {
+                $this->assertSame('expired', $invitation->fresh()->status);
+                $this->assertSame([(int) $revisions[0] + 1, (int) $revisions[1] + 1],
+                    [(int) $parent->fresh()->data_revision, (int) $scope->fresh()->data_revision]);
+            }
+        }
+    }
+
+    public function test_project_invitation_registration_is_blocked_by_project_or_parent_fence(): void
+    {
+        foreach (['project', 'parent'] as $changing) {
+            $owner = User::factory()->create();
+            $project = \Tests\Support\ProjectFixture::create([
+                'created_by_user_id' => $owner->id, 'name' => 'Register '.$changing, 'code' => 'REGISTER-FENCE-'.$changing,
+            ])->refresh();
+            $scope = $project->financeScope;
+            $targetId = $changing === 'project' ? $scope->id : $scope->parent_scope_id;
+            $token = 'register-fence-'.$changing;
+            $email = 'register-fence-'.$changing.'@example.test';
+            FinanceScopeInvitation::create([
+                'finance_scope_id' => $scope->id, 'email' => $email, 'status' => 'pending',
+                'token_hash' => Hash::make($token), 'token_digest' => hash('sha256', $token), 'expires_at' => now()->addDay(),
+            ]);
+            $run = DB::table('migration_runs')->insertGetId(['run_key' => 'register-'.$changing, 'run_type' => 'timezone',
+                'status' => 'applying', 'rule_version' => '1', 'scope_id' => $targetId, 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('finance_scopes')->where('id', $targetId)->update(['active_change_id' => $run]);
+
+            $this->postJson('/project-invitations/'.$token.'/register', [
+                'name' => 'New Guest', 'password' => 'password', 'password_confirmation' => 'password',
+            ])->assertStatus(409);
+            $this->assertDatabaseMissing('users', ['email' => $email]);
+            $this->assertDatabaseHas('finance_scope_invitations', ['email' => $email, 'status' => 'pending']);
+            DB::table('finance_scopes')->where('id', $targetId)->update(['active_change_id' => null]);
+        }
+    }
+
+    public function test_team_invitation_decline_and_expiry_respect_the_scope_fence(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        Mail::fake();
+        $owner = User::factory()->create();
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Team invitation fence']);
+        $invitee = User::factory()->create(['status' => 'active', 'email_verified_at' => now()]);
+        $service = app(TeamInvitationService::class);
+        $invitation = $service->invite($team, $invitee->email, $owner);
+        $token = $invitation->plainToken;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'team-invitation-fence', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+        $revision = (int) $team->fresh()->data_revision;
+
+        try {
+            $service->decline($token, $invitee);
+            $this->fail('Declining must not write during a scope change.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+
+        $invitation->update(['expires_at' => now()->subMinute()]);
+        try {
+            $service->resolve($token);
+            $this->fail('An expired invitation must be rejected.');
+        } catch (AuthorizationException) {
+            $this->assertSame('pending', $invitation->fresh()->status);
+            $this->assertSame($revision, (int) $team->fresh()->data_revision);
+        }
+        DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => null]);
+        try {
+            $service->resolve($token);
+            $this->fail('The invitation is still expired.');
+        } catch (AuthorizationException) {
+            $this->assertSame('expired', $invitation->fresh()->status);
+            $this->assertSame($revision + 1, (int) $team->fresh()->data_revision);
+        }
+    }
+
+    public function test_team_invitation_management_and_acceptance_are_blocked_by_the_scope_fence(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        Mail::fake();
+        $owner = User::factory()->create();
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Team management fence']);
+        $invitee = User::factory()->create(['status' => 'active', 'email_verified_at' => now()]);
+        $service = app(TeamInvitationService::class);
+        $invitation = $service->invite($team, $invitee->email, $owner);
+        $token = $invitation->plainToken;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'team-invitation-management-fence', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+        $revision = (int) $team->fresh()->data_revision;
+
+        foreach ([
+            fn () => $service->invite($team, 'second-invitation@example.test', $owner),
+            fn () => $service->resend($invitation, $owner),
+            fn () => $service->revoke($invitation, $owner),
+            fn () => $service->accept($token, $invitee),
+        ] as $write) {
+            try {
+                $write();
+                $this->fail('Invitation write must wait for the scope change.');
+            } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+        }
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+        $this->assertDatabaseMissing('finance_scope_invitations', ['email' => 'second-invitation@example.test']);
+        $this->assertDatabaseMissing('finance_scope_members', ['finance_scope_id' => $team->id, 'user_id' => $invitee->id]);
+    }
+
     public function test_project_and_team_invitations_expire_at_the_exact_deadline(): void
     {
         $this->travelTo(now()->startOfSecond());
@@ -116,7 +260,7 @@ class InvitationExpiryContractTest extends TestCase
         $this->actingAs($invitee)->post('/project-invitations/'.$token.'/accept')->assertRedirect('/projects/'.$project->code);
         $this->assertDatabaseHas('finance_scope_members', ['finance_scope_id' => $project->finance_scope_id, 'user_id' => $invitee->id, 'status' => 'active']);
         $this->assertDatabaseHas('model_has_roles', ['finance_scope_id' => $project->finance_scope_id, 'model_id' => $invitee->id, 'role_id' => $role->id]);
-        $this->actingAs($invitee)->post('/project-invitations/'.$token.'/accept')->assertForbidden();
+        $this->actingAs($invitee)->post('/project-invitations/'.$token.'/accept')->assertRedirect('/projects/'.$project->code);
         $this->assertSame(1, DB::table('finance_scope_members')->where('finance_scope_id', $project->finance_scope_id)->where('user_id', $invitee->id)->count());
     }
 

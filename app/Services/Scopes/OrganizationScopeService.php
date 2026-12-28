@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\DB;
 final class OrganizationScopeService
 {
     public const OWNER_PERMISSIONS = [
-        'organizations.members.manage', 'organizations.invitations.manage', 'organizations.roles.manage',
+        'organizations.members.manage', 'organizations.invitations.manage', 'organizations.roles.manage', 'organizations.profile.update',
         'projects.view', 'projects.create',
         'accounts.view', 'accounts.balance.view', 'accounts.create', 'accounts.update', 'accounts.delete',
         'categories.view', 'categories.create', 'categories.update', 'categories.delete',
@@ -35,6 +35,16 @@ final class OrganizationScopeService
                 'type' => FinanceScopeType::Organization, 'parent_scope_id' => null,
                 'owner_user_id' => $owner->id, 'created_by_user_id' => $owner->id,
                 'name' => $data['name'], 'code' => $data['code'], 'status' => 'active',
+                'currency_code' => app(\App\Services\Finance\CurrencyCatalog::class)->forNewScope($data['currency'] ?? null),
+                'business_timezone' => app(BusinessTimezone::class)->forNewScope($data['business_timezone'] ?? null),
+                'metadata' => array_key_exists('description', $data) ? ['profile' => [
+                    'description' => trim($data['description']),
+                    'address' => $data['address'] ?? null,
+                    'email' => $data['email'] ?? null,
+                    'phone' => $data['phone'] ?? null,
+                    'website' => $data['website'] ?? null,
+                    'tax_id' => $data['tax_id'] ?? null,
+                ]] : null,
             ]);
             $role = Role::create([
                 'finance_scope_id' => $organization->id, 'project_id' => null,

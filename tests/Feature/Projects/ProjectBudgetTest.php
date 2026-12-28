@@ -20,6 +20,110 @@ class ProjectBudgetTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_budget_resolves_repeated_midnight_for_normalized_month(): void
+    {
+        $f = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update']);
+        $scope = $f['project']->financeScope;
+        $scope->update(['business_timezone' => 'America/Havana']);
+        $base = '/projects/'.$f['project']->code.'/budgets';
+        $this->actingAs($f['user'])->getJson($base.'/date-resolution?date=2020-11-01&time=00%3A00%3A00&scope_settings_version=0')
+            ->assertOk()->assertJsonCount(2, 'candidates');
+        $this->getJson($base.'/date-resolution?date=2020-11-01&time=00%3A00%3A00&scope_settings_version=1')
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->actingAs(User::factory()->create())->getJson($base.'/date-resolution?date=2020-11-01&time=00%3A00%3A00&scope_settings_version=0')
+            ->assertNotFound();
+        $this->actingAs($f['user']);
+        $payload = $this->payload($f, ['sub_category_id' => $f['projectSub']->id, 'period_start' => '2020-11-15', 'amount' => '500',
+            'scope_settings_version' => 0, 'date_resolutions' => ['period_start' => ['time' => '00:00:00', 'offset_seconds' => -18000]]]);
+        $invalid = $payload;
+        $invalid['date_resolutions']['period_start']['offset_seconds'] = 0;
+        $this->postJson($base, $invalid)->assertUnprocessable()->assertJsonValidationErrors('period_start');
+        $this->assertDatabaseMissing('budgets', ['finance_scope_id' => $scope->id]);
+        $this->postJson($base, $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $budget = Budget::query()->where('finance_scope_id', $scope->id)->firstOrFail();
+        $this->assertSame('2020-11-01', $budget->period_start->toDateString());
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $scope->id, 'entity_type' => 'budget',
+            'entity_id' => $budget->id, 'field_key' => 'period_start', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -18000, 'instant_utc' => '2020-11-01 05:00:00.000000']);
+        $this->putJson($base.'/'.$budget->id, [...$payload, 'period_start' => '2020-11-01', 'amount' => '600'])
+            ->assertUnprocessable()->assertJsonValidationErrors('date_resolution');
+        $this->assertSame('500.000', $budget->fresh()->amount);
+    }
+
+    public function test_project_budget_rejects_stale_scope_settings(): void
+    {
+        $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update']);
+        $budget = $this->budget($fixture, null, $fixture['projectSub'], '1000');
+        $url = '/projects/'.$fixture['project']->code.'/budgets';
+        $payload = $this->payload($fixture, ['sub_category_id' => $fixture['projectSub']->id, 'period_start' => '2026-08-01', 'amount' => '2000']);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $fixture['project']->finance_scope_id)->update(['settings_version' => 1]);
+        $this->actingAs($fixture['user'])->postJson($url, [...$payload, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->putJson($url.'/'.$budget->id, [...$payload, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('1000.000', $budget->fresh()->amount);
+        $this->put($url.'/'.$budget->id, [...$payload, 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->assertSame('2000.000', $budget->fresh()->amount);
+    }
+
+    public function test_project_budget_writes_respect_parent_organization_change_fence(): void
+    {
+        $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update', 'budgets.delete']);
+        $budget = $this->budget($fixture, null, $fixture['projectSub'], '1000');
+        $projectScope = $fixture['project']->financeScope;
+        $organizationId = (int) $projectScope->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-budget-parent-fence',
+            'run_type' => 'timezone', 'status' => 'applying', 'rule_version' => '1', 'scope_id' => $organizationId,
+            'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $organizationId)->update(['active_change_id' => $run]);
+        $base = '/projects/'.$fixture['project']->code.'/budgets';
+        $payload = $this->payload($fixture, ['sub_category_id' => $fixture['projectSub']->id, 'period_start' => '2026-08-01']);
+
+        $this->actingAs($fixture['user'])->post($base, $payload)->assertStatus(409);
+        $this->put($base.'/'.$budget->id, $payload)->assertStatus(409);
+        $this->delete($base.'/'.$budget->id)->assertStatus(409);
+        $this->assertNull($budget->fresh()->deleted_at);
+        $this->assertSame('2026-07-01', $budget->fresh()->period_start->toDateString());
+    }
+
+    public function test_project_budget_rejects_a_projected_period_in_the_same_month(): void
+    {
+        $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update']);
+        $fixture['project']->financeScope->update(['business_timezone' => 'America/Los_Angeles']);
+        $source = \App\Services\Scopes\LocalDateAnchor::fromDate('2026-12-01', 'Asia/Ho_Chi_Minh');
+        $attributes = ['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
+            'finance_scope_id' => $fixture['project']->finance_scope_id, 'sub_category_id' => $fixture['projectSub']->id];
+        $budget = Budget::createWithDateAnchor('period_start', $source, [...$attributes, 'period_start' => '2026-11-30', 'amount' => '500']);
+        $other = Budget::create([...$attributes, 'period_start' => '2026-12-01', 'amount' => '400']);
+        \Illuminate\Support\Facades\DB::table('budgets')->where('id', $budget->id)->update(['scope_key' => 'stale-project-key']);
+        $base = '/projects/'.$fixture['project']->code.'/budgets';
+        $payload = $this->payload($fixture, ['sub_category_id' => $fixture['projectSub']->id, 'period_start' => '2026-11-01', 'amount' => '600']);
+
+        $this->actingAs($fixture['user'])->post($base, $payload)->assertSessionHasErrors('category');
+        $this->put($base.'/'.$other->id, $payload)->assertSessionHasErrors('category');
+        $this->assertSame('2026-11-30', $budget->fresh()->period_start->toDateString());
+        $this->assertSame('2026-12-01', $other->fresh()->period_start->toDateString());
+    }
+
+    public function test_project_budget_amount_edit_preserves_projected_date_and_anchor(): void
+    {
+        $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.update']);
+        $fixture['project']->financeScope->update(['business_timezone' => 'America/Los_Angeles']);
+        $source = \App\Services\Scopes\LocalDateAnchor::fromDate('2026-12-01', 'Asia/Ho_Chi_Minh');
+        $budget = Budget::createWithDateAnchor('period_start', $source, ['created_by_user_id' => $fixture['user']->id,
+            'project_id' => $fixture['project']->id, 'finance_scope_id' => $fixture['project']->finance_scope_id,
+            'sub_category_id' => $fixture['projectSub']->id, 'period_start' => '2026-11-30', 'amount' => '500']);
+        $anchor = \Illuminate\Support\Facades\DB::table('scope_time_anchors')->where('entity_type', 'budget')->where('entity_id', $budget->id)->first();
+
+        $this->actingAs($fixture['user'])->put('/projects/'.$fixture['project']->code.'/budgets/'.$budget->id,
+            $this->payload($fixture, ['sub_category_id' => $fixture['projectSub']->id, 'period_start' => '2026-11-30', 'amount' => '600']))
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame('600.000', $budget->fresh()->amount);
+        $this->assertSame('2026-11-30', $budget->fresh()->period_start->toDateString());
+        $this->assertEquals($anchor, \Illuminate\Support\Facades\DB::table('scope_time_anchors')->where('entity_type', 'budget')->where('entity_id', $budget->id)->first());
+    }
+
     public function test_paused_project_budgets_remain_readable_but_reject_writes(): void
     {
         $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update', 'budgets.delete']);
@@ -177,6 +281,7 @@ class ProjectBudgetTest extends TestCase
     public function test_project_budget_stores_currency_and_refuses_to_change_it(): void
     {
         $fixture = $this->projectBudgetFixture(['budgets.view', 'budgets.create', 'budgets.update']);
+        $fixture['project']->financeScope->update(['currency_code' => 'USD']);
         $payload = $this->payload($fixture, ['sub_category_id' => $fixture['projectSub']->id, 'currency_snapshot' => 'USD']);
         $this->actingAs($fixture['user'])->post("/projects/{$fixture['project']->code}/budgets", $payload)->assertSessionHasNoErrors();
         $budget = Budget::where('project_id', $fixture['project']->id)->firstOrFail();
@@ -189,7 +294,8 @@ class ProjectBudgetTest extends TestCase
     {
         $fixture = $this->projectBudgetFixture(['budgets.view']);
         $this->budget($fixture, null, $fixture['projectSub'], '1000.000');
-        $account = Account::create(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'finance_scope_id' => $fixture['project']->finance_scope_id, 'name' => 'USD account', 'currency' => 'USD']);
+        $fixture['project']->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'finance_scope_id' => $fixture['project']->finance_scope_id, 'name' => 'USD account', 'currency' => 'USD']);
         $this->transaction($fixture['project'], $account, 'USD expense', '10.250', null, $fixture['projectSub']);
         $this->actingAs($fixture['user'])->get("/projects/{$fixture['project']->code}/budgets")
             ->assertOk()->assertInertia(fn (Assert $page) => $page->where('budgets.0.currency', 'VND')
@@ -292,7 +398,7 @@ class ProjectBudgetTest extends TestCase
             ['type' => 'sub_category', 'id' => $projectSub->id],
         ]);
 
-        $account = Account::create([
+        $account = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,
@@ -300,7 +406,7 @@ class ProjectBudgetTest extends TestCase
             'currency' => 'VND',
             'opening_balance' => '0.000',
         ]);
-        $otherAccount = Account::create([
+        $otherAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $otherProject->id,
             'finance_scope_id' => $otherProject->finance_scope_id,
@@ -313,7 +419,7 @@ class ProjectBudgetTest extends TestCase
         $this->transaction($project, $account, 'Project only', '200.000', null, $projectSub);
         $this->transaction($project, $account, 'Common only', '300.000', $commonSub, null);
         $this->transaction($otherProject, $otherAccount, 'Other project', '400.000', null, $otherProjectSub);
-        Transaction::create([
+        \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $user->id,
             'finance_scope_id' => $commonSub->finance_scope_id,
             'account_id' => $account->id,
@@ -410,7 +516,7 @@ class ProjectBudgetTest extends TestCase
         ?SubCategory $commonSubCategory = null,
         ?SubCategory $projectSubCategory = null,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $account->created_by_user_id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,

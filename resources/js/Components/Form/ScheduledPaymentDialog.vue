@@ -1,7 +1,8 @@
 <script setup>
 import {computed} from 'vue';
 import AppSelect from './AppSelect.vue';
-import {useForm} from '@inertiajs/vue3';
+import {useForm, usePage} from '@inertiajs/vue3';
+import {scopeBusinessToday} from '../../composables/scopeDate';
 import FormModalShell from './FormModalShell.vue';
 import FormField from './FormField.vue';
 import {useI18nText} from '../../i18n';
@@ -13,9 +14,17 @@ const props = defineProps({
 });
 const emit = defineEmits(['close']);
 const {t} = useI18nText();
-const today = new Date();
-const localToday = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, '0'), String(today.getDate()).padStart(2, '0')].join('-');
-const form = useForm({account_id: String(props.transaction.account_id ?? props.transaction.account?.id ?? ''), payment_date: localToday});
+const scope = usePage().props.activeScope;
+const localToday = scopeBusinessToday(scope);
+const form = useForm({account_id: String(props.transaction.account_id ?? props.transaction.account?.id ?? ''), payment_date: localToday, date_resolutions: {},
+    scope_settings_version: ['personal', 'project', 'organization', 'team'].includes(scope?.kind) ? Number(scope.settingsVersion ?? 0) : null});
+const dateResolutionEndpoint = computed(() => {
+    if (scope?.kind === 'personal') return '/personal/finance/date-resolution';
+    if (scope?.kind === 'project' && scope.code) return `/projects/${encodeURIComponent(scope.code)}/date-resolution`;
+    if (scope?.kind === 'organization' && scope.code) return `/organizations/${encodeURIComponent(scope.code)}/date-resolution`;
+    if (scope?.kind === 'team' && scope.code) return `/teams/${encodeURIComponent(scope.code)}/date-resolution`;
+    return '';
+});
 
 const options = computed(() => props.accounts.filter(account => account.is_active !== false).map(account => ({
     value: String(account.id),
@@ -30,6 +39,7 @@ function submit() {
 <template>
     <FormModalShell show :title="t('mark_paid', 'Đánh dấu đã thanh toán')" :submit-text="t('pay', 'Thanh toán')" :processing="form.processing"
         testid="schedule-payment-dialog" @close="emit('close')" @submit="submit">
+        <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
         <p>{{ transaction.name }}</p>
         <FormField id="schedule-payment-account" :label="t('account', 'Tài khoản')" :error="form.errors.account_id" required>
             <AppSelect id="schedule-payment-account" v-model="form.account_id" :options="options" searchable

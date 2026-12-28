@@ -33,6 +33,7 @@ use App\Services\Finance\OperationLegGuard;
 use App\Services\Finance\TransactionCurrencyReader;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Scopes\PersonalFinanceScopeService;
+use App\Services\Scopes\ScopeWriteFence;
 use Brick\Math\BigDecimal;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -50,6 +51,27 @@ final class TeamContributionService
         private readonly PersonalFinanceScopeService $personalScopes,
     ) {}
 
+    public function recordedDateResolution(User $actor, FinanceScope $team, string $date, string $time, mixed $expectedVersion): array
+    {
+        return app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($actor, $team, $date, $time, $expectedVersion): array {
+            $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
+            $this->assertNewContributionAllowed($team, $actor, 'teams.contributions.record');
+            abort_unless(app(ScopedPermissionReadLock::class)->allows($actor, $team, 'teams.contributions.record'), 403);
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $team->id, $expectedVersion);
+            try {
+                $zone = (string) $team->business_timezone;
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($date, $zone, '00:00:00');
+                if (count($midnights) > 1 && $time !== '00:00:00') {
+                    throw ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return ['timezone' => $zone, 'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($date, $zone),
+                    'midnight_candidates' => $midnights, 'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($date, $zone, $time)];
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, didWrite: static fn (): bool => false);
+    }
+
     public function submitFromPersonal(User $member, FinanceScope $team, array $input): FinanceOperation
     {
         $this->assertNewContributionAllowed($team, $member, 'teams.contributions.create');
@@ -61,6 +83,10 @@ final class TeamContributionService
             'currency' => strtoupper(trim((string) $account->currency)), 'contributed_at' => CarbonImmutable::parse($data['contributed_at'])->toDateString(),
             'personal_account_id' => (int) $data['personal_account_id'], 'personal_sub_category_id' => (int) $data['personal_sub_category_id'],
             'description' => $data['description'] ?? null];
+        if (isset($data['date_resolutions']['contributed_at'])) {
+            $choice = $data['date_resolutions']['contributed_at'];
+            $intent['date_resolution'] = ['time' => $choice['time'], 'offset_seconds' => (int) $choice['offset_seconds']];
+        }
         $authorize = function () use ($team, $member, $personalScope): void {
             $lockedTeam = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
             app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($member, (int) $lockedTeam->id, 'team_id');
@@ -70,9 +96,20 @@ final class TeamContributionService
             abort_unless($personal->type === FinanceScopeType::Personal && $personal->status === 'active'
                 && (int) $personal->owner_user_id === (int) $member->id, 403);
         };
-        $operation = app(TeamContributionIdempotencyService::class)->execute($member, FinanceOperationType::TeamContribution,
-            $data['idempotency_key'], $intent, $authorize,
-            fn () => $this->createPersonalContribution($member, $team, [...$input, 'idempotency_key' => (string) Str::uuid()]));
+        $created = false;
+        $operation = app(ScopeWriteFence::class)->run([(int) $team->id, (int) $personalScope->id],
+            function () use ($member, $team, $personalScope, $data, $intent, $authorize, $input, &$created): FinanceOperation {
+                $created = false;
+                return app(TeamContributionIdempotencyService::class)->execute($member, FinanceOperationType::TeamContribution,
+                    $data['idempotency_key'], $intent, $authorize, function () use ($member, $team, $input, &$created): FinanceOperation {
+                        $created = true;
+                        return $this->createPersonalContribution($member, $team, [...$input, 'idempotency_key' => (string) Str::uuid()]);
+                    }, function () use ($team, $personalScope, $input): void {
+                        $guard = app(\App\Services\Scopes\ScopeSettingsVersionGuard::class);
+                        $guard->assertCurrent((int) $personalScope->id, $input['scope_settings_version'] ?? null);
+                        $guard->assertCurrent((int) $team->id, $input['team_settings_version'] ?? null);
+                    });
+            }, didWrite: function () use (&$created): bool { return $created; });
 
         return $this->loadOperation($operation);
     }
@@ -85,6 +122,10 @@ final class TeamContributionService
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'], 'contributed_at' => ['required', 'date'],
             'team_account_id' => ['nullable', 'integer'], 'team_sub_category_id' => ['nullable', 'integer'],
             'note' => ['nullable', 'string', 'max:5000'],
+            'date_resolutions' => ['sometimes', 'array:contributed_at'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
         ])->validate();
         $currency = app(TeamCurrencyGuard::class)->inspect($team, null, 'team_id');
         $intent = ['team_id' => (int) $team->id, 'contributor_id' => (int) $data['contributor_user_id'],
@@ -93,6 +134,10 @@ final class TeamContributionService
             'team_account_id' => isset($data['team_account_id']) ? (int) $data['team_account_id'] : null,
             'team_sub_category_id' => isset($data['team_sub_category_id']) ? (int) $data['team_sub_category_id'] : null,
             'note' => $data['note'] ?? null];
+        if (isset($data['date_resolutions']['contributed_at'])) {
+            $choice = $data['date_resolutions']['contributed_at'];
+            $intent['date_resolution'] = ['time' => $choice['time'], 'offset_seconds' => (int) $choice['offset_seconds']];
+        }
         $lockedTeam = null;
         $grants = [];
         $authorize = function () use ($team, $actor, $data, &$lockedTeam, &$grants): void {
@@ -109,9 +154,19 @@ final class TeamContributionService
             app(ImportAuthorizationSnapshotGuard::class)->lockMasters([], [(int) $transaction->sub_category_id], $grants);
             app(CategoryScopeService::class)->includingArchived()->authorizeTransaction($actor, $transaction, FinanceContext::team($lockedTeam));
         };
-        $operation = app(TeamContributionIdempotencyService::class)->execute($actor, FinanceOperationType::TeamContribution,
-            $data['idempotency_key'], $intent, $authorize,
-            fn () => $this->createTeamContribution($actor, $team, [...$input, 'idempotency_key' => (string) Str::uuid()]), null, $authorizeReplay);
+        $created = false;
+        $operation = app(ScopeWriteFence::class)->run([(int) $team->id],
+            function () use ($actor, $team, $data, $intent, $authorize, $input, $authorizeReplay, &$lockedTeam, &$created): FinanceOperation {
+                $created = false;
+                return app(TeamContributionIdempotencyService::class)->execute($actor, FinanceOperationType::TeamContribution,
+                    $data['idempotency_key'], $intent, $authorize, function () use ($actor, $team, $input, &$created): FinanceOperation {
+                        $created = true;
+                        return $this->createTeamContribution($actor, $team, [...$input, 'idempotency_key' => (string) Str::uuid()]);
+                    }, function () use (&$lockedTeam, $input): void {
+                        app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)
+                            ->assertCurrent((int) $lockedTeam->id, $input['scope_settings_version'] ?? null);
+                    }, $authorizeReplay);
+            }, didWrite: function () use (&$created): bool { return $created; });
 
         return $this->loadOperation($operation);
     }
@@ -189,26 +244,36 @@ final class TeamContributionService
             }
             app(TeamCurrencyGuard::class)->assertWritable($team, $currentTeamCurrency, 'team_id');
             app(MoneyAmountPrecision::class)->assertAllowed($amount, $currentTeamCurrency);
+            try {
+                $choice = $data['date_resolutions']['contributed_at'] ?? null;
+                $dateAnchor = $choice === null
+                    ? \App\Services\Scopes\LocalDateAnchor::fromUserDate($contributedAt, (string) $personalScope->business_timezone)
+                    : \App\Services\Scopes\LocalDateAnchor::fromExplicit($contributedAt, (string) $personalScope->business_timezone,
+                        $choice['time'], (int) $choice['offset_seconds']);
+                $teamDate = $dateAnchor->inZone((string) $team->business_timezone)->format('Y-m-d');
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['contributed_at' => \App\Services\Scopes\ScopeDateError::message($contributedAt, (string) $personalScope->business_timezone)]);
+            }
             $operation = FinanceOperation::query()->create([
                 'type' => FinanceOperationType::TeamContribution,
                 'status' => FinanceOperationStatus::PendingConfirmation,
                 'idempotency_key' => $data['idempotency_key'],
                 'initiated_by_user_id' => $member->id,
-                'occurred_at' => $contributedAt,
+                'occurred_at' => $dateAnchor->utc(),
             ]);
             $reference = "TEAM-CONTRIBUTION-{$operation->id}";
             $operation->update(['reference' => $reference]);
 
-            TeamContribution::query()->create([
+            TeamContribution::createWithDateAnchor('contributed_at', $dateAnchor, [
                 'finance_operation_id' => $operation->id,
                 'finance_scope_id' => $team->id,
                 'contributor_user_id' => $member->id,
                 'entry_mode' => TeamContributionEntryMode::MemberPersonal,
                 'amount' => $amount,
-                'contributed_at' => $contributedAt,
+                'contributed_at' => $teamDate,
             ]);
 
-            $personalTransaction = Transaction::query()->create([
+            $personalTransaction = Transaction::recordForDateAnchor($dateAnchor, [
                 'created_by_user_id' => $member->id,
                 'finance_scope_id' => $personalAccount->finance_scope_id,
                 'project_id' => null,
@@ -223,7 +288,7 @@ final class TeamContributionService
                 'description' => $data['description'] ?? null,
             ]);
 
-            $teamTransaction = Transaction::query()->create([
+            $teamTransaction = Transaction::recordForDateAnchor($dateAnchor, [
                 'created_by_user_id' => $member->id,
                 'finance_scope_id' => $team->id,
                 'project_id' => null,
@@ -233,7 +298,7 @@ final class TeamContributionService
                 'status' => 'pending_confirmation',
                 'name' => __('lang.team_contribution_team_transaction_name', ['member' => $member->name]),
                 'amount' => $amount,
-                'transaction_date' => $contributedAt,
+                'transaction_date' => $teamDate,
                 'reference' => $reference,
                 'description' => null,
             ]);
@@ -271,6 +336,10 @@ final class TeamContributionService
             'team_account_id' => ['nullable', 'integer'],
             'team_sub_category_id' => ['nullable', 'integer'],
             'note' => ['nullable', 'string', 'max:5000'],
+            'date_resolutions' => ['sometimes', 'array:contributed_at'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
         ])->validate();
 
         $contributor = User::query()
@@ -336,19 +405,29 @@ final class TeamContributionService
             app(TeamCurrencyGuard::class)->assertWritable($team, $currency, 'team_id');
             app(MoneyAmountPrecision::class)->assertAllowed($amount, $currency);
 
+            try {
+                $choice = $data['date_resolutions']['contributed_at'] ?? null;
+                $dateAnchor = $choice === null
+                    ? \App\Services\Scopes\LocalDateAnchor::fromUserDate($contributedAt, (string) $team->business_timezone)
+                    : \App\Services\Scopes\LocalDateAnchor::fromExplicit($contributedAt, (string) $team->business_timezone,
+                        $choice['time'], (int) $choice['offset_seconds']);
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['contributed_at' => \App\Services\Scopes\ScopeDateError::message($contributedAt, (string) $team->business_timezone)]);
+            }
+
             $operation = FinanceOperation::query()->create([
                 'type' => FinanceOperationType::TeamContribution,
                 'status' => FinanceOperationStatus::Confirmed,
                 'idempotency_key' => $data['idempotency_key'],
                 'initiated_by_user_id' => $actor->id,
                 'confirmed_by_user_id' => $actor->id,
-                'occurred_at' => $contributedAt,
+                'occurred_at' => $dateAnchor->utc(),
                 'confirmed_at' => now(),
             ]);
             $reference = "TEAM-CONTRIBUTION-{$operation->id}";
             $operation->update(['reference' => $reference]);
 
-            TeamContribution::query()->create([
+            TeamContribution::createWithDateAnchor('contributed_at', $dateAnchor, [
                 'finance_operation_id' => $operation->id,
                 'finance_scope_id' => $team->id,
                 'contributor_user_id' => $contributor->id,
@@ -357,7 +436,7 @@ final class TeamContributionService
                 'contributed_at' => $contributedAt,
             ]);
 
-            $teamTransaction = Transaction::query()->create([
+            $teamTransaction = Transaction::recordForDateAnchor($dateAnchor, [
                 'created_by_user_id' => $actor->id,
                 'finance_scope_id' => $team->id,
                 'project_id' => null,
@@ -392,7 +471,11 @@ final class TeamContributionService
     {
         $this->assertReviewAllowed($team, $actor);
 
-        return DB::transaction(function () use ($actor, $team, $operation): FinanceOperation {
+        $personalScopeId = $this->linkedPersonalScopeId($operation);
+        $scopeIds = array_values(array_filter([(int) $team->id, $personalScopeId]));
+        $changed = false;
+        return app(ScopeWriteFence::class)->run($scopeIds, function () use ($actor, $team, $operation, $personalScopeId, &$changed): FinanceOperation {
+            $changed = false;
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             $guard = app(ImportAuthorizationSnapshotGuard::class);
             $grants = $guard->lockAndVerify($actor, (int) $team->id, 'operation');
@@ -401,7 +484,7 @@ final class TeamContributionService
             $guard->lockMasters([], [(int) $teamTransaction->sub_category_id], $grants);
             app(CategoryScopeService::class)->includingArchived()->authorizeTransaction($actor, $teamTransaction, FinanceContext::team($team));
             $this->assertNotContributor($lockedOperation, $actor);
-            $this->assertReviewLegs($team, $lockedOperation, $teamTransaction);
+            $this->assertReviewLegs($team, $lockedOperation, $teamTransaction, $personalScopeId);
             if ($lockedOperation->status === FinanceOperationStatus::Confirmed) {
                 return $this->loadOperation($lockedOperation);
             }
@@ -409,23 +492,7 @@ final class TeamContributionService
                 throw new ConflictHttpException(__('lang.contribution_already_processed'));
             }
 
-            $personalLink = FinanceOperationTransaction::query()
-                ->where('finance_operation_id', $lockedOperation->id)
-                ->where('role', FinanceOperationTransactionRole::PersonalOutflow->value)
-                ->with('transaction.account')
-                ->lockForUpdate()
-                ->first();
-            $teamTransaction->loadMissing('account');
-            $reader = app(TransactionCurrencyReader::class);
-            $teamCurrency = strtoupper(trim((string) $reader->resolve($teamTransaction)));
-            $personalCurrency = $personalLink?->transaction
-                ? strtoupper(trim((string) $reader->resolve($personalLink->transaction)))
-                : '';
-            if ($teamCurrency === '' || $personalCurrency === '' || $teamCurrency !== $personalCurrency) {
-                throw ValidationException::withMessages(['operation' => __('lang.team_settlement_account_currency_error')]);
-            }
-            app(MoneyAmountPrecision::class)->assertAllowed($teamTransaction->amount, $teamCurrency, 'operation');
-
+            $changed = true;
             $lockedOperation->update([
                 'status' => FinanceOperationStatus::Confirmed,
                 'confirmed_by_user_id' => $actor->id,
@@ -443,7 +510,7 @@ final class TeamContributionService
             );
 
             return $loaded;
-        });
+        }, didWrite: function () use (&$changed): bool { return $changed; });
     }
 
     public function reject(
@@ -461,7 +528,11 @@ final class TeamContributionService
             ]);
         }
 
-        return DB::transaction(function () use ($actor, $team, $operation, $reason): FinanceOperation {
+        $personalScopeId = $this->linkedPersonalScopeId($operation);
+        $scopeIds = array_values(array_filter([(int) $team->id, $personalScopeId]));
+        $changed = false;
+        return app(ScopeWriteFence::class)->run($scopeIds, function () use ($actor, $team, $operation, $reason, $personalScopeId, &$changed): FinanceOperation {
+            $changed = false;
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             $guard = app(ImportAuthorizationSnapshotGuard::class);
             $grants = $guard->lockAndVerify($actor, (int) $team->id, 'operation');
@@ -470,7 +541,7 @@ final class TeamContributionService
             $guard->lockMasters([], [(int) $teamTransaction->sub_category_id], $grants);
             app(CategoryScopeService::class)->includingArchived()->authorizeTransaction($actor, $teamTransaction, FinanceContext::team($team));
             $this->assertNotContributor($lockedOperation, $actor);
-            $this->assertReviewLegs($team, $lockedOperation, $teamTransaction);
+            $this->assertReviewLegs($team, $lockedOperation, $teamTransaction, $personalScopeId);
             if ($lockedOperation->status === FinanceOperationStatus::Rejected && $lockedOperation->rejection_reason === $reason) {
                 return $this->loadOperation($lockedOperation);
             }
@@ -478,6 +549,7 @@ final class TeamContributionService
                 throw new ConflictHttpException(__('lang.contribution_already_processed'));
             }
 
+            $changed = true;
             $lockedOperation->update([
                 'status' => FinanceOperationStatus::Rejected,
                 'rejected_by_user_id' => $actor->id,
@@ -496,7 +568,7 @@ final class TeamContributionService
             );
 
             return $loaded;
-        });
+        }, didWrite: function () use (&$changed): bool { return $changed; });
     }
 
     private function assertNewContributionAllowed(FinanceScope $team, User $actor, string $permission): void
@@ -564,6 +636,10 @@ final class TeamContributionService
             'personal_sub_category_id' => ['required', 'integer'],
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'],
             'contributed_at' => ['required', 'date'],
+            'date_resolutions' => ['sometimes', 'array:contributed_at'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
             'description' => ['nullable', 'string', 'max:5000'],
         ])->validate();
     }
@@ -637,7 +713,18 @@ final class TeamContributionService
         return [$lockedOperation, $teamTransaction];
     }
 
-    private function assertReviewLegs(FinanceScope $team, FinanceOperation $operation, Transaction $teamTransaction): void
+    private function linkedPersonalScopeId(FinanceOperation $operation): ?int
+    {
+        $scopeId = DB::table('finance_operation_transactions as link')
+            ->join('transactions as personal', 'personal.id', '=', 'link.transaction_id')
+            ->where('link.finance_operation_id', $operation->id)
+            ->where('link.role', FinanceOperationTransactionRole::PersonalOutflow->value)
+            ->value('personal.finance_scope_id');
+
+        return $scopeId === null ? null : (int) $scopeId;
+    }
+
+    private function assertReviewLegs(FinanceScope $team, FinanceOperation $operation, Transaction $teamTransaction, ?int $expectedPersonalScopeId): void
     {
         $contribution = TeamContribution::query()->where('finance_operation_id', $operation->id)->firstOrFail();
         if ($contribution->entry_mode !== TeamContributionEntryMode::MemberPersonal) {
@@ -657,20 +744,22 @@ final class TeamContributionService
         $reader = app(TransactionCurrencyReader::class);
         $currency = $reader->historical($teamTransaction);
         if ($links->count() !== 2 || (int) $teamId !== (int) $teamTransaction->id
-            || ! $personal || ! $scope || $scope->type !== FinanceScopeType::Personal
+            || ! $personal || ! $scope || (int) $scope->id !== $expectedPersonalScopeId || $scope->type !== FinanceScopeType::Personal
             || (int) $scope->owner_user_id !== (int) $contribution->contributor_user_id
             || (int) $operation->initiated_by_user_id !== (int) $contribution->contributor_user_id
             || (int) $personal->created_by_user_id !== (int) $contribution->contributor_user_id
             || (int) $teamTransaction->created_by_user_id !== (int) $contribution->contributor_user_id
             || $personal->type !== 'expense' || $personal->status !== 'settled'
             || $teamTransaction->type !== 'income' || $teamTransaction->status !== $expectedTeamStatus
-            || ! BigDecimal::of($personal->amount)->isEqualTo($contribution->amount)
             || ! BigDecimal::of($teamTransaction->amount)->isEqualTo($contribution->amount)
-            || ! $currency || $currency === 'UNKNOWN' || $reader->historical($personal) !== $currency) {
+            || ! $currency || $currency === 'UNKNOWN'
+            || $reader->historical($personal) !== $scope->currency_code
+            || ! app(\App\Services\Scopes\ContributionCurrencyProof::class)->matches($teamTransaction, $personal)) {
             throw ValidationException::withMessages(['operation' => __('lang.team_settlement_account_currency_error')]);
         }
         app(TeamCurrencyGuard::class)->inspect($team, $currency, 'operation');
         app(MoneyAmountPrecision::class)->assertAllowed($contribution->amount, $currency, 'operation');
+        app(MoneyAmountPrecision::class)->assertAllowed($personal->amount, $scope->currency_code, 'operation');
     }
 
     private function loadOperation(FinanceOperation $operation): FinanceOperation

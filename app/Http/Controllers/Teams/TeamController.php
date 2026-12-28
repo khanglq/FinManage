@@ -6,6 +6,7 @@ use App\Enums\FinanceScopeType;
 use App\Enums\TransactionType;
 use App\Finance\FinanceContext;
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Teams\Concerns\ReadsTeamSnapshot;
 use App\Models\Account;
 use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
@@ -15,8 +16,10 @@ use App\Models\Transaction;
 use App\Services\Auth\CategoryScopeService;
 use App\Services\Finance\TransactionCurrencyReader;
 use App\Services\Scopes\ScopeAccessService;
+use App\Services\Scopes\BusinessTimezone;
 use App\Services\Scopes\WorkspaceEntryResolver;
 use App\Services\Teams\TeamScopeService;
+use App\Services\Teams\TeamCurrencyGuard;
 use Brick\Math\BigDecimal;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -25,6 +28,7 @@ use Inertia\Response;
 
 class TeamController extends Controller
 {
+    use ReadsTeamSnapshot;
     public function __construct(
         private readonly TeamScopeService $teamScopeService,
         private readonly ScopeAccessService $scopeAccessService,
@@ -44,6 +48,8 @@ class TeamController extends Controller
             ->pluck('aggregate', 'finance_scope_id');
 
         return Inertia::render('Teams/Index', [
+            'timezone_options' => app(BusinessTimezone::class)->options(),
+            'default_timezone' => app(BusinessTimezone::class)->forNewScope(),
             'teams' => $teams->map(fn (FinanceScope $team): array => [
                 'id' => $team->id,
                 'name' => $team->name,
@@ -63,9 +69,17 @@ class TeamController extends Controller
             'name' => ['required', 'string', 'max:255'],
             'code' => ['nullable', 'string', 'max:100'],
             'description' => ['nullable', 'string', 'max:2000'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'business_timezone' => ['nullable', 'string', 'timezone:all_with_bc'],
+            'creation_request_id' => ['nullable', 'uuid'],
         ]);
 
-        $team = $this->teamScopeService->createTeam($request->user(), $data);
+        $key = $data['creation_request_id'] ?? null;
+        unset($data['creation_request_id']);
+        $team = app(\App\Services\Scopes\ScopeCreationRequest::class)->run(
+            $request->user(), 'team', $key, $data,
+            fn (): FinanceScope => $this->teamScopeService->createTeam($request->user(), $data),
+        );
 
         return redirect()
             ->route('teams.show', $team->code)
@@ -73,6 +87,11 @@ class TeamController extends Controller
     }
 
     public function show(Request $request, FinanceScope $team): Response
+    {
+        return $this->teamReadSnapshot($request, $team, 'teams.view', fn (FinanceScope $current): Response => $this->dashboard($request, $current));
+    }
+
+    private function dashboard(Request $request, FinanceScope $team): Response
     {
         $categoryScope = app(CategoryScopeService::class)->includingArchived();
         $context = FinanceContext::team($team);
@@ -116,14 +135,18 @@ class TeamController extends Controller
                 default => $balances[$currency],
             };
         }
-        if ($balances === [] && $unknownCurrencyCount === 0 && $unknownAccountCurrencyCount === 0) {
-            $balances[(string) config('finmanage.currency', 'VND')] = BigDecimal::zero();
+        $currencyStatus = null;
+        if ($hasHiddenTransactions || ! $canViewAccounts || ! $canViewBalance || $unknownCurrencyCount || $unknownAccountCurrencyCount) {
+            $balances = [];
+        } elseif ($balances === []) {
+            $empty = app(TeamCurrencyGuard::class)->forEmptyTotals($team);
+            $currencyStatus = $empty['status'];
+            if ($empty['currency'] !== null) {
+                $balances[$empty['currency']] = BigDecimal::zero();
+            }
         }
         ksort($balances);
         $balances = array_map(fn (BigDecimal $value): string => (string) $value->toScale(3), $balances);
-        if ($hasHiddenTransactions || ! $canViewAccounts || ! $canViewBalance || $unknownCurrencyCount || $unknownAccountCurrencyCount) {
-            $balances = [];
-        }
 
         return Inertia::render('Teams/Show', [
             'team' => [
@@ -158,6 +181,7 @@ class TeamController extends Controller
                 'balance' => count($balances) === 1 ? reset($balances) : null,
             ],
             'balance_by_currency' => $balances,
+            'team_currency_status' => $currencyStatus,
             'shortcuts' => [
                 'accounts' => route('teams.accounts.index', $team->code, false),
                 'transactions' => route('teams.transactions.index', $team->code, false),

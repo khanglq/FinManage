@@ -2,12 +2,20 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\HasScopedDateAnchors;
+use App\Models\Concerns\HasPublishedPeriodSlot;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class TeamSettlementBatch extends Model
 {
+    use HasScopedDateAnchors;
+    use HasPublishedPeriodSlot;
+
+    protected function scopedDateFields(): array { return ['period_start', 'period_end']; }
+    protected function scopedDateEntityType(): string { return 'team_settlement_batch'; }
+
     public const STATUS_DRAFT = 'draft';
 
     public const STATUS_CLOSED = 'closed';

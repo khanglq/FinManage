@@ -19,6 +19,97 @@ class ProjectTransactionExportTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_export_waits_if_scope_is_already_changing(): void
+    {
+        $fixture = $this->fixture(['transactions.export']);
+        $this->startProjectChange((int) $fixture['project']->finance_scope_id);
+        $this->actingAs($fixture['user'])->getJson('/projects/'.$fixture['project']->code.'/transactions/export')
+            ->assertStatus(409);
+    }
+
+    public function test_project_export_rechecks_scope_change_before_streaming(): void
+    {
+        $fixture = $this->fixture(['transactions.export']);
+        $response = $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code.'/transactions/export')->assertOk();
+        $this->startProjectChange((int) $fixture['project']->finance_scope_id);
+        $level = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('A changing project must not stream a partial export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $inner = $exception->getInnerException();
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $inner);
+            $this->assertSame(409, $inner->getStatusCode());
+            $this->assertSame('', ob_get_contents());
+        } finally {
+            while (ob_get_level() > $level) ob_end_clean();
+        }
+    }
+
+    private function startProjectChange(int $scopeId): void
+    {
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) \Illuminate\Support\Str::uuid(), 'run_type' => 'timezone_change',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scopeId,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scopeId)->update(['active_change_id' => $run]);
+    }
+
+    public function test_project_export_rechecks_membership_before_streaming(): void
+    {
+        $fixture = $this->fixture(['transactions.export']);
+        $response = $this->actingAs($fixture['user'])
+            ->get('/projects/'.$fixture['project']->code.'/transactions/export')->assertOk();
+        \App\Models\FinanceScopeMember::query()
+            ->where('finance_scope_id', $fixture['project']->finance_scope_id)
+            ->where('user_id', $fixture['user']->id)->update(['status' => 'inactive']);
+
+        $level = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('An inactive project member must not receive the export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $exception->getInnerException());
+        } finally {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
+        }
+    }
+
+    public function test_project_export_rechecks_category_grants_before_streaming(): void
+    {
+        $fixture = $this->fixture(['transactions.export']);
+        $response = $this->actingAs($fixture['user'])
+            ->get('/projects/'.$fixture['project']->code.'/transactions/export')->assertOk();
+        $role = Role::query()->where('name', 'project-transaction-exporter')->firstOrFail();
+        \App\Models\RoleCategoryPermission::query()->where('role_id', $role->id)->delete();
+
+        $this->assertStringNotContainsString('Allowed project only', $response->streamedContent());
+    }
+
+    public function test_project_export_rechecks_export_permission_before_streaming(): void
+    {
+        $fixture = $this->fixture(['transactions.export']);
+        $response = $this->actingAs($fixture['user'])
+            ->get('/projects/'.$fixture['project']->code.'/transactions/export')->assertOk();
+        Role::query()->where('name', 'project-transaction-exporter')->firstOrFail()
+            ->revokePermissionTo('transactions.export');
+
+        $level = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('A user whose export permission was revoked must not receive the export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $exception->getInnerException());
+        } finally {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
+        }
+    }
+
     public function test_project_csv_export_includes_local_category_and_excludes_other_scopes(): void
     {
         $fixture = $this->fixture(['transactions.export']);

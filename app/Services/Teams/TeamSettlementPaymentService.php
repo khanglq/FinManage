@@ -25,6 +25,7 @@ use App\Services\Finance\OperationLegGuard;
 use App\Services\Finance\TransactionCurrencyReader;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Scopes\PersonalFinanceScopeService;
+use App\Services\Scopes\ScopeWriteFence;
 use Brick\Math\BigDecimal;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -66,6 +67,13 @@ final class TeamSettlementPaymentService
             'team_account_id' => [$entryPoint === 'team' ? 'required' : 'prohibited', 'integer'],
             'team_sub_category_id' => [$entryPoint === 'team' ? 'required' : 'prohibited', 'integer'],
             'paid_at' => ['required', 'date'],
+            'date_resolutions' => ['sometimes', 'array:paid_at'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
+            'scope_settings_version' => ['nullable', 'integer', 'min:0'],
+            'linked_settings_version' => ['nullable', 'integer', 'min:0'],
+            'exchange_rate' => ['nullable', 'string', 'max:40'],
             'note' => ['nullable', 'string', 'max:2000'],
         ])->validate();
         $team = $settlement->financeScope()->firstOrFail();
@@ -79,6 +87,11 @@ final class TeamSettlementPaymentService
             'team_account_id' => isset($data['team_account_id']) ? (int) $data['team_account_id'] : null,
             'team_sub_category_id' => isset($data['team_sub_category_id']) ? (int) $data['team_sub_category_id'] : null,
             'paid_at' => $paidAt, 'note' => $data['note'] ?? null];
+        if (isset($data['exchange_rate'])) $intent['exchange_rate'] = $data['exchange_rate'];
+        if (isset($data['date_resolutions']['paid_at'])) {
+            $choice = $data['date_resolutions']['paid_at'];
+            $intent['date_resolution'] = ['time' => $choice['time'], 'offset_seconds' => (int) $choice['offset_seconds']];
+        }
         $lockedTeam = null;
         $lockedSettlement = null;
         $grants = [];
@@ -101,6 +114,10 @@ final class TeamSettlementPaymentService
         };
         $prepare = function () use ($member, $personalScope, $paymentAmount, $data, $amount, $currency, $entryPoint, &$lockedTeam, &$lockedSettlement, &$grants): array {
             $team = $lockedTeam;
+            $personalScope = FinanceScope::query()->lockForUpdate()->findOrFail($personalScope->id);
+            $guard = app(\App\Services\Scopes\ScopeSettingsVersionGuard::class);
+            $guard->assertCurrent((int) ($entryPoint === 'team' ? $team->id : $personalScope->id), $data['scope_settings_version'] ?? null);
+            $guard->assertCurrent((int) ($entryPoint === 'team' ? $personalScope->id : $team->id), $data['linked_settings_version'] ?? null);
             if ($entryPoint === 'personal') {
                 $settings = app(TeamContributionSettingService::class)->lockDefaultsForContribution($team);
                 $teamAccountId = (int) $settings->default_contribution_account_id;
@@ -124,10 +141,8 @@ final class TeamSettlementPaymentService
                 throw ValidationException::withMessages(['amount' => __('lang.team_settlement_currency_error')]);
             }
             app(TeamCurrencyGuard::class)->inspect($team, $currency, 'team_account_id');
-            foreach (['team_account_id' => $teamAccount, 'personal_account_id' => $personalAccount] as $field => $account) {
-                if (strtoupper(trim((string) $account->currency)) !== $currency) {
-                    throw ValidationException::withMessages([$field => __('lang.team_settlement_account_currency_error')]);
-                }
+            if ($teamAccount->currency !== $currency || $personalAccount->currency !== $personalScope->currency_code) {
+                throw ValidationException::withMessages(['personal_account_id' => __('lang.team_settlement_account_currency_error')]);
             }
             app(MoneyAmountPrecision::class)->assertAllowed($amount, $currency);
 
@@ -151,14 +166,66 @@ final class TeamSettlementPaymentService
                 ]);
             }
 
-            return compact('team', 'teamAccount', 'teamSubCategory', 'personalAccount', 'personalSubCategory');
+            $basis = DB::table('team_settlement_currency_bases')->where('settlement_id', $lockedSettlement->id)
+                ->orderByDesc('version')->lockForUpdate()->first();
+            $allocation = null;
+            $manualRate = null;
+            if ($basis) {
+                $validOrigin = $basis->migration_run_id === null
+                    ? app(\App\Services\Scopes\TeamSplitSettlementBasis::class)->validOrigin($basis)
+                    : DB::table('migration_runs')->where('id', $basis->migration_run_id)->where('status', 'published')
+                        ->lockForUpdate()->exists();
+                if (! $validOrigin || (int) $basis->team_scope_id !== (int) $team->id
+                    || (int) $basis->personal_scope_id !== (int) $personalScope->id
+                    || $basis->team_currency !== $currency || $basis->personal_currency !== $personalScope->currency_code
+                    || app(\App\Services\Scopes\CurrencyObligationPreview::class)->blocking($team,
+                        app(\App\Services\Scopes\TeamObligationCurrencyInspector::class)->inspect($team, $currency, current: true)) !== []) {
+                    throw ValidationException::withMessages(['amount' => __('lang.team_settlement_currency_error')]);
+                }
+                $basisProof = json_decode((string) $basis->source_evidence, true);
+                $newAdjustments = app(\App\Services\Scopes\ManualSettlementAllocation::class)->hasUntrackedAdjustments($basis);
+                if ($basis->personal_remaining === null || ! empty($basisProof['payment_components']) || $newAdjustments) {
+                    $needsRate = app(\App\Services\Scopes\ManualSettlementAllocation::class)->requiresUserRate($basis);
+                    $rate = $needsRate ? (string) ($data['exchange_rate'] ?? '') : '1';
+                    $mixed = app(\App\Services\Scopes\ManualSettlementAllocation::class)
+                        ->plan($basis, $this->formatMinorUnits($paymentAmount), $rate);
+                    $manualRate = ['basis_id' => (int) $basis->id, 'team_currency' => $currency,
+                        'team_amount' => $this->formatMinorUnits($paymentAmount), 'personal_currency' => $personalScope->currency_code,
+                        ...$mixed,
+                        'rate' => $rate, 'entered_by_user_id' => $member->id];
+                } else {
+                    $allocation = app(\App\Services\Scopes\SettlementPaymentAllocation::class)
+                        ->plan($basis, $this->formatMinorUnits($paymentAmount));
+                }
+            } elseif ($personalAccount->currency !== $currency) {
+                throw ValidationException::withMessages(['personal_account_id' => __('lang.team_settlement_account_currency_error')]);
+            }
+            return compact('team', 'teamAccount', 'teamSubCategory', 'personalAccount', 'personalSubCategory', 'allocation', 'manualRate');
         };
-        $create = function (array $prepared) use ($member, $personalScope, $paymentAmount, $paidAt, $data, $currency, &$lockedSettlement): FinanceOperation {
+        $created = false;
+        $create = function (array $prepared) use ($member, $personalScope, $paymentAmount, $paidAt, $data, $currency, $entryPoint, &$lockedSettlement, &$created): FinanceOperation {
+            $created = true;
             ['team' => $team, 'teamAccount' => $teamAccount, 'teamSubCategory' => $teamSubCategory,
-                'personalAccount' => $personalAccount, 'personalSubCategory' => $personalSubCategory] = $prepared;
+                'personalAccount' => $personalAccount, 'personalSubCategory' => $personalSubCategory,
+                'allocation' => $allocation, 'manualRate' => $manualRate] = $prepared;
+            $personalAmount = $manualRate['personal_amount'] ?? $allocation['personal_amount'] ?? $this->formatMinorUnits($paymentAmount);
             app(TeamCurrencyGuard::class)->assertWritable($team, $currency, 'team_account_id');
 
-            $teamTransaction = Transaction::query()->create([
+            $personalScope = FinanceScope::query()->lockForUpdate()->findOrFail($personalScope->id);
+            $originZone = $entryPoint === 'team' ? $team->business_timezone : $personalScope->business_timezone;
+            try {
+                $choice = $data['date_resolutions']['paid_at'] ?? null;
+                $dateAnchor = $choice === null
+                    ? \App\Services\Scopes\LocalDateAnchor::fromUserDate($paidAt, (string) $originZone)
+                    : \App\Services\Scopes\LocalDateAnchor::fromExplicit($paidAt, (string) $originZone,
+                        $choice['time'], (int) $choice['offset_seconds']);
+                $teamDate = $dateAnchor->inZone((string) $team->business_timezone)->format('Y-m-d');
+                $personalDate = $dateAnchor->inZone((string) $personalScope->business_timezone)->format('Y-m-d');
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['paid_at' => \App\Services\Scopes\ScopeDateError::message($paidAt, (string) $originZone)]);
+            }
+
+            $teamTransaction = Transaction::recordForDateAnchor($dateAnchor, [
                 'created_by_user_id' => $member->id,
                 'project_id' => null,
                 'finance_scope_id' => $team->id,
@@ -168,11 +235,11 @@ final class TeamSettlementPaymentService
                 'status' => 'pending_confirmation',
                 'name' => __('lang.settlement_team_transaction_name', ['member' => $member->name]),
                 'amount' => $this->formatMinorUnits($paymentAmount),
-                'transaction_date' => $paidAt,
+                'transaction_date' => $teamDate,
                 'reference' => "TEAM-SETTLEMENT-{$lockedSettlement->id}",
                 'description' => $data['note'] ?? null,
             ]);
-            $personalTransaction = Transaction::query()->create([
+            $personalTransaction = Transaction::recordForDateAnchor($dateAnchor, [
                 'created_by_user_id' => $member->id,
                 'project_id' => null,
                 'finance_scope_id' => $personalScope->id,
@@ -181,19 +248,19 @@ final class TeamSettlementPaymentService
                 'type' => 'expense',
                 'status' => 'settled',
                 'name' => __('lang.settlement_personal_transaction_name', ['team' => $team->name]),
-                'amount' => $this->formatMinorUnits($paymentAmount),
-                'transaction_date' => $paidAt,
+                'amount' => $personalAmount,
+                'transaction_date' => $personalDate,
                 'reference' => "TEAM-SETTLEMENT-{$lockedSettlement->id}",
                 'description' => $data['note'] ?? null,
             ]);
             $operation = FinanceOperation::create(['type' => FinanceOperationType::TeamSettlementPayment,
                 'status' => FinanceOperationStatus::PendingConfirmation, 'idempotency_key' => (string) Str::uuid(),
-                'initiated_by_user_id' => $member->id, 'occurred_at' => $paidAt]);
+                'initiated_by_user_id' => $member->id, 'occurred_at' => $dateAnchor->utc()]);
             $legGuard = app(OperationLegGuard::class);
             $legGuard->attach($operation, $teamTransaction, FinanceOperationTransactionRole::TeamInflow,
                 (int) $team->id, (int) $member->id, $this->formatMinorUnits($paymentAmount), $currency, 'pending_confirmation');
             $legGuard->attach($operation, $personalTransaction, FinanceOperationTransactionRole::PersonalOutflow,
-                (int) $personalScope->id, (int) $member->id, $this->formatMinorUnits($paymentAmount), $currency, 'settled');
+                (int) $personalScope->id, (int) $member->id, $personalAmount, $personalScope->currency_code, 'settled');
             $payment = TeamSettlementPayment::query()->create([
                 'settlement_id' => $lockedSettlement->id,
                 'finance_operation_id' => $operation->id,
@@ -204,8 +271,19 @@ final class TeamSettlementPaymentService
                 'personal_transaction_id' => $personalTransaction->id,
                 'status' => TeamSettlementPayment::STATUS_PENDING_CONFIRMATION,
                 'initiated_by_user_id' => $member->id,
-                'paid_at' => $paidAt,
+                'paid_at' => $dateAnchor->utc(),
             ]);
+
+            if ($allocation) {
+                app(\App\Services\Scopes\CurrencyStoredBasisVerifier::class)->insert('team_settlement_currency_allocations', [
+                    ...$allocation, 'payment_id' => $payment->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
+            if ($manualRate) {
+                app(\App\Services\Scopes\CurrencyStoredBasisVerifier::class)->insert('team_settlement_manual_rates', [
+                    ...$manualRate, 'payment_id' => $payment->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
 
             $lockedSettlement->update([
                 'status' => TeamMemberSettlement::STATUS_PENDING_CONFIRMATION,
@@ -214,8 +292,13 @@ final class TeamSettlementPaymentService
 
             return $operation;
         };
-        $operation = app(FinanceIntentCoordinator::class)->execute($member, FinanceOperationType::TeamSettlementPayment,
-            $data['idempotency_key'], $intent, $authorize, $create, $prepare);
+        $operation = app(ScopeWriteFence::class)->run([(int) $team->id, (int) $personalScope->id],
+            function () use ($member, $data, $intent, $authorize, $create, $prepare, &$created): FinanceOperation {
+                $created = false;
+                return app(FinanceIntentCoordinator::class)->execute($member, FinanceOperationType::TeamSettlementPayment,
+                    $data['idempotency_key'], $intent, $authorize, $create, $prepare);
+            },
+            didWrite: function () use (&$created): bool { return $created; });
 
         return TeamSettlementPayment::query()->where('finance_operation_id', $operation->id)->firstOrFail();
     }
@@ -224,9 +307,12 @@ final class TeamSettlementPaymentService
     {
         $team = $payment->financeScope()->firstOrFail();
         $this->authorizeConfirmation($team, $teamActor);
+        $personalScopeId = $this->linkedPersonalScopeId($payment);
+        $changed = false;
 
-        return DB::transaction(function () use ($payment, $teamActor, $team): TeamSettlementPayment {
-            [$lockedPayment, $settlement, $operation] = $this->lockPaymentForReview($payment, $teamActor, $team);
+        return app(ScopeWriteFence::class)->run([(int) $team->id, $personalScopeId], function () use ($payment, $teamActor, $team, $personalScopeId, &$changed): TeamSettlementPayment {
+            $changed = false;
+            [$lockedPayment, $settlement, $operation] = $this->lockPaymentForReview($payment, $teamActor, $team, $personalScopeId);
 
             if ($lockedPayment->status === TeamSettlementPayment::STATUS_CONFIRMED) {
                 return $lockedPayment;
@@ -237,13 +323,6 @@ final class TeamSettlementPaymentService
             }
 
             $currency = $this->settlementCurrency($settlement, 'payment');
-            $lockedPayment->load(['teamTransaction.account', 'personalTransaction.account']);
-            foreach ([$lockedPayment->teamTransaction, $lockedPayment->personalTransaction] as $transaction) {
-                $actual = $transaction ? app(TransactionCurrencyReader::class)->historical($transaction) : null;
-                if (strtoupper(trim((string) $actual)) !== $currency) {
-                    throw ValidationException::withMessages(['payment' => __('lang.team_settlement_account_currency_error')]);
-                }
-            }
             app(MoneyAmountPrecision::class)->assertAllowed($lockedPayment->amount, $currency, 'payment');
             $newPaidAmount = BigDecimal::of($settlement->amount_paid)->plus($lockedPayment->amount);
             $amountDue = $this->effectiveDue($settlement);
@@ -254,6 +333,7 @@ final class TeamSettlementPaymentService
                 ]);
             }
 
+            $changed = true;
             $lockedPayment->update([
                 'status' => TeamSettlementPayment::STATUS_CONFIRMED,
                 'confirmed_by_user_id' => $teamActor->id,
@@ -274,7 +354,7 @@ final class TeamSettlementPaymentService
             $this->settlementService->refreshBatchStatus($settlement->batch()->firstOrFail());
 
             return $lockedPayment->refresh();
-        });
+        }, didWrite: function () use (&$changed): bool { return $changed; });
     }
 
     public function rejectPayment(
@@ -288,9 +368,12 @@ final class TeamSettlementPaymentService
         if ($reason === '' || mb_strlen($reason) > 2000) {
             throw ValidationException::withMessages(['reason' => __('lang.team_contribution_rejection_reason_invalid')]);
         }
+        $personalScopeId = $this->linkedPersonalScopeId($payment);
+        $changed = false;
 
-        return DB::transaction(function () use ($payment, $teamActor, $reason, $team): TeamSettlementPayment {
-            [$lockedPayment, $settlement, $operation] = $this->lockPaymentForReview($payment, $teamActor, $team);
+        return app(ScopeWriteFence::class)->run([(int) $team->id, $personalScopeId], function () use ($payment, $teamActor, $reason, $team, $personalScopeId, &$changed): TeamSettlementPayment {
+            $changed = false;
+            [$lockedPayment, $settlement, $operation] = $this->lockPaymentForReview($payment, $teamActor, $team, $personalScopeId);
 
             if ($lockedPayment->status === TeamSettlementPayment::STATUS_REJECTED && $lockedPayment->rejection_reason === $reason) {
                 return $lockedPayment;
@@ -299,6 +382,7 @@ final class TeamSettlementPaymentService
                 throw new ConflictHttpException(__('lang.payment_already_processed'));
             }
 
+            $changed = true;
             $lockedPayment->update([
                 'status' => TeamSettlementPayment::STATUS_REJECTED,
                 'rejected_by_user_id' => $teamActor->id,
@@ -326,11 +410,24 @@ final class TeamSettlementPaymentService
             $this->settlementService->refreshBatchStatus($settlement->batch()->firstOrFail());
 
             return $lockedPayment->refresh();
-        });
+        }, didWrite: function () use (&$changed): bool { return $changed; });
     }
 
-    /** Lock in the same Team → debt → payment order as submission. */
-    private function lockPaymentForReview(TeamSettlementPayment $payment, User $actor, FinanceScope $team): array
+    /** Identify both scope locks before locking obligations and payment rows. */
+    private function linkedPersonalScopeId(TeamSettlementPayment $payment): int
+    {
+        $scopeId = DB::table('team_settlement_payments as payment')
+            ->join('transactions as personal', 'personal.id', '=', 'payment.personal_transaction_id')
+            ->where('payment.id', $payment->id)->value('personal.finance_scope_id');
+        if (! $scopeId) {
+            throw ValidationException::withMessages(['payment' => __('lang.team_settlement_currency_error')]);
+        }
+
+        return (int) $scopeId;
+    }
+
+    /** The scope fence is already held in ID order before Team → debt → payment. */
+    private function lockPaymentForReview(TeamSettlementPayment $payment, User $actor, FinanceScope $team, int $expectedPersonalScopeId): array
     {
         $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
         $guard = app(ImportAuthorizationSnapshotGuard::class);
@@ -366,6 +463,7 @@ final class TeamSettlementPaymentService
             default => null,
         };
         if (! $teamTransaction || ! $personalTransaction || ! $personalScope
+            || (int) $personalScope->id !== $expectedPersonalScopeId
             || (int) $locked->member_user_id !== (int) $settlement->member_user_id
             || (int) $operation->initiated_by_user_id !== (int) $locked->member_user_id
             || (int) $locked->initiated_by_user_id !== (int) $locked->member_user_id
@@ -379,11 +477,10 @@ final class TeamSettlementPaymentService
         }
         $currency = $this->settlementCurrency($settlement, 'payment');
         app(TeamCurrencyGuard::class)->inspect($team, $currency, 'payment');
-        foreach ($transactions as $transaction) {
-            if (app(TransactionCurrencyReader::class)->historical($transaction) !== $currency
-                || ! BigDecimal::of($transaction->amount)->isEqualTo($locked->amount)) {
-                throw ValidationException::withMessages(['payment' => __('lang.team_settlement_currency_error')]);
-            }
+        $inspection = app(\App\Services\Scopes\TeamObligationCurrencyInspector::class)->inspect($team, $currency, current: true);
+        if (collect($inspection['issues'])->contains(fn (array $issue): bool =>
+            $issue['entity'] === 'payment' && (int) $issue['id'] === (int) $locked->id)) {
+            throw ValidationException::withMessages(['payment' => __('lang.team_settlement_currency_error')]);
         }
         $guard->lockMasters([], [(int) $teamTransaction->sub_category_id], $grants);
         app(CategoryScopeService::class)->includingArchived()->authorizeTransaction($actor, $teamTransaction, FinanceContext::team($team));

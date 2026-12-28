@@ -6,13 +6,13 @@ use App\Actions\Accounts\DeleteAccount;
 use App\Finance\FinanceContext;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Teams\Concerns\ResolvesTeamFinanceScope;
+use App\Http\Controllers\Teams\Concerns\ReadsTeamSnapshot;
 use App\Infrastructure\Auth\ScopedPermissionReadLock;
 use App\Models\Account;
 use App\Models\FinanceScope;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
-use App\Services\Finance\MoneyAmountPrecision;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Teams\TeamCurrencyGuard;
 use Brick\Math\BigDecimal;
@@ -25,10 +25,15 @@ use Inertia\Response;
 class TeamAccountController extends Controller
 {
     use ResolvesTeamFinanceScope;
+    use ReadsTeamSnapshot;
 
     public function index(Request $request, FinanceScope $team): Response
     {
-        $team = $this->teamScope($request);
+        return $this->teamReadSnapshot($request, $team, 'accounts.view', fn (FinanceScope $current): Response => $this->listing($request, $current));
+    }
+
+    private function listing(Request $request, FinanceScope $team): Response
+    {
         $canSeeBalance = $request->user()->can('accounts.balance.view');
         $canViewTransactions = $request->user()->can('transactions.view');
         $visible = app(CategoryScopeService::class)->includingArchived()
@@ -58,14 +63,24 @@ class TeamAccountController extends Controller
                 ];
             });
 
+        try {
+            $defaultCurrency = app(TeamCurrencyGuard::class)->inspect($team) ?: config('finmanage.currency', 'VND');
+            $currencyHistoryError = null;
+        } catch (\Illuminate\Validation\ValidationException $error) {
+            $defaultCurrency = null;
+            $currencyHistoryError = $error->errors()['currency'][0] ?? $error->getMessage();
+        }
+
         return Inertia::render('Teams/Accounts', [
             'team' => ['id' => $team->id, 'name' => $team->name, 'code' => $team->code],
             'accounts' => $accounts,
-            'can_manage' => $request->user()->can('accounts.create'),
-            'can_create' => $request->user()->can('accounts.create'),
-            'can_update' => $request->user()->can('accounts.update') && $canSeeBalance
+            'default_currency' => $defaultCurrency,
+            'currency_history_error' => $currencyHistoryError,
+            'can_manage' => $team->status === 'active' && $request->user()->can('accounts.create'),
+            'can_create' => $team->status === 'active' && $request->user()->can('accounts.create'),
+            'can_update' => $team->status === 'active' && $request->user()->can('accounts.update') && $canSeeBalance
                 && ! $accounts->contains(fn (array $account): bool => $account['opening_balance'] === null),
-            'can_delete' => $request->user()->can('accounts.delete'),
+            'can_delete' => $team->status === 'active' && $request->user()->can('accounts.delete'),
         ]);
     }
 
@@ -74,7 +89,6 @@ class TeamAccountController extends Controller
         $team = $this->teamScope($request);
 
         $data = $this->validatedData($request);
-        app(MoneyAmountPrecision::class)->assertAllowed($data['opening_balance'], $data['currency'] ?? null, 'opening_balance');
         DB::transaction(function () use ($request, $team, $data): void {
             $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
             $guard = app(ImportAuthorizationSnapshotGuard::class);
@@ -128,7 +142,16 @@ class TeamAccountController extends Controller
         Account $account,
         DeleteAccount $deleteAccount,
     ): RedirectResponse {
-        $deleteAccount->handle($this->teamAccount($request, $account));
+        $account = $this->teamAccount($request, $account);
+        DB::transaction(function () use ($request, $team, $account, $deleteAccount): void {
+            $team = app(TeamCurrencyGuard::class)->lockTeam((int) $team->id);
+            app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $team->id, 'account');
+            $active = User::query()->whereKey($request->user()->id)->where('status', 'active')->exists();
+            $member = $team->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
+            abort_unless($active && $member && app(ScopedPermissionReadLock::class)->allows($request->user(), $team, 'accounts.delete'), 403);
+            $account = Account::query()->where('finance_scope_id', $team->id)->lockForUpdate()->findOrFail($account->id);
+            $deleteAccount->handle($account);
+        });
 
         return back()->with('success', __('lang.account_deleted'));
     }

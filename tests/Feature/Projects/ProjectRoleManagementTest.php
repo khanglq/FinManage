@@ -20,6 +20,60 @@ class ProjectRoleManagementTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_role_matrix_lists_only_applicable_report_permissions(): void
+    {
+        $f = $this->roleFixture();
+        $this->actingAs($f['manager'])->get('/projects/'.$f['project']->code.'/roles')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('permissionGroups', function ($groups): bool {
+                $reports = collect($groups)->firstWhere('key', 'reports');
+                return collect($reports['permissions'])->pluck('key')->all() === ['reports.categories.view', 'reports.export']
+                    && $reports['permissions'][0]['label_key'] === 'permission_project_reports_view';
+            }));
+    }
+
+    public function test_edit_preserves_existing_inapplicable_project_report_permission(): void
+    {
+        $f = $this->roleFixture();
+        $f['managerRole']->givePermissionTo('reports.monthly.view');
+        $role = Role::create(['project_id' => $f['project']->id, 'finance_scope_id' => $f['project']->finance_scope_id,
+            'name' => 'legacy-report-reader', 'display_name' => 'Legacy report reader', 'guard_name' => 'web']);
+        $role->givePermissionTo(['transactions.view', 'reports.monthly.view']);
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+        $this->actingAs($f['manager']->fresh())->patch('/projects/'.$f['project']->code.'/roles/'.$role->id, $this->payload([
+            'name' => 'legacy-report-reader', 'display_name' => 'Legacy report reader',
+            'permissions' => ['transactions.view', 'reports.monthly.view'],
+        ]))->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($role->fresh()->hasPermissionTo('reports.monthly.view'));
+    }
+
+    public function test_project_role_changes_respect_scope_fence_and_revision(): void
+    {
+        $fixture = $this->roleFixture();
+        $project = $fixture['project'];
+        $scope = $project->financeScope;
+        $before = (int) $scope->fresh()->data_revision;
+        $this->actingAs($fixture['manager'])->post("/projects/{$project->code}/roles", $this->payload())
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertGreaterThan($before, (int) $scope->fresh()->data_revision);
+        $role = Role::where('finance_scope_id', $scope->id)->where('name', 'project-finance-reader')->firstOrFail();
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'project-role-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $scope->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $scope->id)->update(['active_change_id' => $run]);
+        $this->patchJson("/projects/{$project->code}/roles/{$role->id}", $this->payload(['display_name' => 'Blocked']))->assertStatus(409);
+        $this->assertNotSame('Blocked', $role->fresh()->display_name);
+    }
+
+    public function test_project_roles_wait_when_parent_organization_is_changing(): void
+    {
+        $f = $this->roleFixture();
+        $parentId = (int) $f['project']->financeScope->parent_scope_id;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'project-role-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $this->actingAs($f['manager'])->postJson('/projects/'.$f['project']->code.'/roles', $this->payload())->assertStatus(409);
+        $this->assertDatabaseMissing('roles', ['finance_scope_id' => $f['project']->finance_scope_id, 'name' => 'project-finance-reader']);
+    }
+
     public function test_project_manager_can_manage_roles_only_with_local_category_scope(): void
     {
         $fixture = $this->roleFixture();

@@ -88,6 +88,7 @@ class PersonalTeamObligationTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $member = User::factory()->create(['status' => 'active']);
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($member);
+        $scope->update(['currency_code' => 'USD']);
         $account = Account::create(['created_by_user_id' => $member->id, 'finance_scope_id' => $scope->id,
             'name' => 'USD', 'currency' => 'USD', 'opening_balance' => '0']);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expense', 'type' => 'expense']);

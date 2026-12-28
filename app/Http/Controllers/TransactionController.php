@@ -78,8 +78,12 @@ class TransactionController extends Controller
     public function pay(Request $request, Transaction $transaction, RecordTransaction $record): RedirectResponse
     {
         $data = $request->validate(['account_id' => ['sometimes', 'required', 'integer', 'min:1'],
-            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d', 'before_or_equal:today']]);
-        $record->pay($request->user(), app(DefaultOrganizationScopeService::class)->getOrCreate(), $transaction, $data['account_id'] ?? null, $data['payment_date'] ?? null);
+            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
+            'date_resolutions' => ['sometimes', 'array:payment_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
+        $record->pay($request->user(), app(DefaultOrganizationScopeService::class)->getOrCreate(), $transaction, $data['account_id'] ?? null, $data['payment_date'] ?? null, null, false, $data['date_resolutions'] ?? []);
 
         return back()->with('success', __('lang.transaction_paid'));
     }
@@ -107,11 +111,11 @@ class TransactionController extends Controller
         }
 
         if ($request->filled('date_from')) {
-            $query->whereDate('transaction_date', '>=', $request->string('date_from'));
+            $query->whereEffectiveDate('>=', (string) $request->string('date_from'));
         }
 
         if ($request->filled('date_to')) {
-            $query->whereDate('transaction_date', '<=', $request->string('date_to'));
+            $query->whereEffectiveDate('<=', (string) $request->string('date_to'));
         }
 
         return response()->streamDownload(function () use ($query, $includeVoided): void {

@@ -27,7 +27,7 @@ const tabs = computed(() => [
     { key: 'categories', label: t('categories', 'Hạng mục'), href: `${basePath.value}/categories`, permission: 'categories.view' },
     { key: 'members', label: t('members', 'Thành viên'), href: `${basePath.value}/members`, permission: 'projects.members.manage' },
     { key: 'roles', label: t('roles', 'Vai trò'), href: `${basePath.value}/roles`, permission: 'projects.roles.manage' },
-    { key: 'reports', label: t('reports', 'Báo cáo'), href: `${basePath.value}/reports`, permission: 'reports.categories.view' },
+    { key: 'reports', label: t('reports', 'Báo cáo'), href: `${basePath.value}/reports/hub`, activePrefix: `${basePath.value}/reports`, permission: 'reports.categories.view' },
 ].filter((tab) => permissionSet.value.has(tab.permission)));
 const projectOptions = computed(() => projects.value.map((project) => ({
     value: String(project.code),
@@ -49,7 +49,8 @@ const statusTone = computed(() => ({
 function isActive(tab) {
     const path = page.url.split('?')[0];
 
-    return tab.exact ? path === tab.href : path === tab.href || path.startsWith(`${tab.href}/`);
+    const prefix = tab.activePrefix || tab.href;
+    return tab.exact ? path === prefix : path === prefix || path.startsWith(`${prefix}/`);
 }
 </script>
 

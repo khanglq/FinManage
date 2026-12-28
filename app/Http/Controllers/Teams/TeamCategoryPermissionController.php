@@ -55,7 +55,7 @@ final class TeamCategoryPermissionController extends Controller
         $roles = Role::query()->where('finance_scope_id', $team->id)->with('categoryPermissions')->orderBy('name')->get()
             ->map(fn (Role $role) => [
                 'id' => $role->id, 'name' => $role->name, 'display_name' => $role->display_name,
-                'can_edit' => ! in_array((int) $role->id, $actorRoles, true)
+                'can_edit' => $team->status === 'active' && ! in_array((int) $role->id, $actorRoles, true)
                     && ! $role->categoryPermissions->contains(fn ($grant) => ! $this->isHistoricalGrant($grant, $team) && ($grant->category_id
                         ? ! in_array((int) $grant->category_id, $categoryIds, true)
                         : ! in_array((int) $grant->sub_category_id, $leafIds, true))),

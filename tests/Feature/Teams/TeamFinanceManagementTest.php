@@ -47,7 +47,7 @@ class TeamFinanceManagementTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Finance Team']);
-        $account = Account::create([
+        $account = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $owner->id,
             'finance_scope_id' => $team->id,
             'name' => 'Team Wallet',
@@ -71,7 +71,7 @@ class TeamFinanceManagementTest extends TestCase
         RoleCategoryPermission::query()->firstOrCreate([
             'role_id' => $ownerRole->id, 'category_id' => $category->id,
         ]);
-        Transaction::create([
+        \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $owner->id,
             'finance_scope_id' => $team->id,
             'account_id' => $account->id,
@@ -82,7 +82,7 @@ class TeamFinanceManagementTest extends TestCase
             'amount' => '50.000',
             'transaction_date' => '2026-07-06',
         ]);
-        Transaction::create([
+        \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $owner->id,
             'finance_scope_id' => $team->id,
             'account_id' => $account->id,
@@ -107,10 +107,11 @@ class TeamFinanceManagementTest extends TestCase
                 ->where('shortcuts.contributions', "/teams/{$team->code}/contributions")
                 ->where('shortcuts.settlements', "/teams/{$team->code}/settlements"));
 
-        $usd = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+        $team->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'name' => 'USD wallet', 'opening_balance' => '20', 'currency' => 'USD']);
         foreach ([['settled', '5.25'], ['pending_confirmation', '10']] as [$status, $amount]) {
-            Transaction::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'account_id' => $usd->id, 'sub_category_id' => $subCategory->id,
                 'type' => 'expense', 'status' => $status, 'name' => $status, 'amount' => $amount,
                 'transaction_date' => '2026-07-06']);
@@ -200,13 +201,13 @@ class TeamFinanceManagementTest extends TestCase
         $teamA = $teamService->createTeam($ownerA, ['name' => 'Team A']);
         $teamB = $teamService->createTeam($ownerB, ['name' => 'Team B']);
         $teamService->addAcceptedMember($teamA, $memberA);
-        Account::create([
+        \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $ownerA->id,
             'finance_scope_id' => $teamA->id,
             'name' => 'Wallet A',
             'opening_balance' => '0.000',
         ]);
-        Account::create([
+        \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $ownerB->id,
             'finance_scope_id' => $teamB->id,
             'name' => 'Wallet B',

@@ -1,6 +1,5 @@
-export function formatMoney(value, currency = 'VND', decimals = 3) {
-    return `${Number(value || 0).toLocaleString('vi-VN', {
-        minimumFractionDigits: decimals,
-        maximumFractionDigits: decimals,
-    })} ${currency}`;
+import { formatCurrencyAmount } from '../moneyDisplay.js';
+
+export function formatMoney(value, currency = 'VND', language = 'vi') {
+    return `${formatCurrencyAmount(value, currency, language)} ${currency}`;
 }

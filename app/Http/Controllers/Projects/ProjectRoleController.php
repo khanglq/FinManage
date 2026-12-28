@@ -12,6 +12,7 @@ use App\Models\Category;
 use App\Models\FinanceScope;
 use App\Models\Project;
 use App\Models\Role;
+use App\Services\Scopes\ScopeWriteFence;
 use App\Models\SubCategory;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
@@ -47,7 +48,19 @@ class ProjectRoleController extends Controller
                 ->get()
                 ->map(fn (Role $role): array => $this->rolePayload($role, $selection->categoryIds(), $selection->allowedSubCategoryIds(), $actorRoles))
                 ->values(),
-            'permissionGroups' => $this->permissionCatalog->groups(),
+            'permissionGroups' => collect($this->permissionCatalog->groups())->map(function (array $group): array {
+                if ($group['key'] !== 'reports') return $group;
+                $group['permissions'] = collect($group['permissions'])
+                    ->filter(fn (array $item): bool => in_array($item['key'], ['reports.categories.view', 'reports.export'], true))
+                    ->map(function (array $item): array {
+                        if ($item['key'] === 'reports.categories.view') {
+                            $item['label_key'] = 'permission_project_reports_view';
+                            $item['description_key'] = 'permission_project_reports_view_description';
+                        }
+                        return $item;
+                    })->values()->all();
+                return $group;
+            })->all(),
             'categoryTree' => $this->categoryTree($project, $selection->categoryIds(), $selection->allowedSubCategoryIds()),
         ]);
     }
@@ -94,15 +107,22 @@ class ProjectRoleController extends Controller
 
     private function lockAccess(Request $request, Project $project): array
     {
-        $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-        $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
-        app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
-        app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $scope->id, 'category_scope');
-        $member = $scope->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
-        $active = User::query()->whereKey($request->user()->id)->where('status', 'active')->exists();
-        abort_unless($member && $active && app(ScopedPermissionReadLock::class)->allows($request->user(), $scope, 'projects.roles.manage'), 403);
+        $scopeId = (int) $project->finance_scope_id;
+        $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+        abort_unless($parentId > 0, 404);
+        return app(ScopeWriteFence::class)->run([$parentId, $scopeId], function () use ($request, $project, $scopeId, $parentId): array {
+            $project = Project::query()->lockForUpdate()->findOrFail($project->id);
+            abort_unless((int) $project->finance_scope_id === $scopeId, 409);
+            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scopeId);
+            abort_unless((int) $scope->parent_scope_id === $parentId, 409);
+            app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
+            app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $scope->id, 'category_scope');
+            $member = $scope->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
+            $active = User::query()->whereKey($request->user()->id)->where('status', 'active')->exists();
+            abort_unless($member && $active && app(ScopedPermissionReadLock::class)->allows($request->user(), $scope, 'projects.roles.manage'), 403);
 
-        return [$project, app(CategoryScopeService::class)->forUser($request->user(), FinanceContext::project($project))];
+            return [$project, app(CategoryScopeService::class)->forUser($request->user(), FinanceContext::project($project))];
+        });
     }
 
     private function assertWithinScope(array $nodes, array $categoryIds, array $subCategoryIds): void

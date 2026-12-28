@@ -33,9 +33,12 @@ class CashbookMoneyPrecisionTest extends TestCase
 
     public function test_personal_cashbook_validates_amount_against_account_currency(): void
     {
-        $user = User::factory()->create();
-        $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
-        $this->checkScope($user, $scope->id, '/personal/finance/transactions');
+        foreach (['VND', 'USD'] as $currency) {
+            $user = User::factory()->create();
+            $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
+            $scope->update(['currency_code' => $currency]);
+            $this->checkScope($user, $scope->id, '/personal/finance/transactions', $currency);
+        }
     }
 
     public function test_team_cashbook_validates_amount_against_account_currency(): void
@@ -43,7 +46,7 @@ class CashbookMoneyPrecisionTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $user = User::factory()->create();
         foreach (['VND', 'USD'] as $currency) {
-            $team = app(TeamScopeService::class)->createTeam($user, ['name' => 'Precision team '.$currency]);
+            $team = app(TeamScopeService::class)->createTeam($user, ['name' => 'Precision team '.$currency, 'currency' => $currency]);
             $this->checkScope($user, $team->id, '/teams/'.$team->code.'/transactions', $currency);
         }
     }
@@ -60,7 +63,7 @@ class CashbookMoneyPrecisionTest extends TestCase
         $category = Category::create(['finance_scope_id' => $organization->id, 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
         $leaf = SubCategory::create(['finance_scope_id' => $organization->id, 'category_id' => $category->id, 'name' => 'Item', 'is_active' => true]);
         \App\Models\RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
-        $account = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $organization->id, 'name' => 'VND', 'opening_balance' => '0', 'currency' => 'VND', 'is_active' => true]);
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $organization->id, 'name' => 'VND', 'opening_balance' => '0', 'currency' => 'VND', 'is_active' => true]);
         $payload = ['account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
             'name' => 'Global amount', 'transaction_date' => '2026-11-30', 'amount' => '10.5'];
         $this->actingAs($user)->postJson('/organizations/default-organization/transactions', $payload)->assertUnprocessable()->assertJsonValidationErrors('amount');
@@ -71,11 +74,12 @@ class CashbookMoneyPrecisionTest extends TestCase
     {
         $user = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
-        $vnd = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id, 'name' => 'VND', 'opening_balance' => '0', 'currency' => 'VND', 'is_active' => true]);
-        $usd = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id, 'name' => 'USD', 'opening_balance' => '0', 'currency' => 'USD', 'is_active' => true]);
+        $scope->update(['currency_code' => null]); // Legacy mixed ledger.
+        $vnd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id, 'name' => 'VND', 'opening_balance' => '0', 'currency' => 'VND', 'is_active' => true]);
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id, 'name' => 'USD', 'opening_balance' => '0', 'currency' => 'USD', 'is_active' => true]);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
         $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Item', 'is_active' => true]);
-        $transaction = Transaction::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+        $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
             'account_id' => $usd->id, 'sub_category_id' => $leaf->id, 'global_sub_category_id' => $leaf->id,
             'type' => 'expense', 'status' => 'settled', 'name' => 'Existing USD', 'amount' => '10', 'transaction_date' => '2026-11-30']);
         $payload = ['account_id' => $vnd->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
@@ -89,13 +93,13 @@ class CashbookMoneyPrecisionTest extends TestCase
     {
         $category = Category::create(['finance_scope_id' => $scopeId, 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
         $leaf = SubCategory::create(['finance_scope_id' => $scopeId, 'category_id' => $category->id, 'name' => 'Item', 'is_active' => true]);
-        if ($onlyCurrency !== null) {
+        if ($onlyCurrency !== null && str_starts_with($url, '/teams/')) {
             $role = \App\Models\Role::query()->where('finance_scope_id', $scopeId)->where('name', 'team-owner')->firstOrFail();
             \App\Models\RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
         }
         foreach ([['VND', '10.5', '10'], ['USD', '0.001', '0.01']] as [$currency, $invalid, $valid]) {
             if ($onlyCurrency !== null && $currency !== $onlyCurrency) continue;
-            $account = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scopeId,
+            $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scopeId,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency, 'is_active' => true]);
             $payload = ['account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
                 'name' => $currency.' transaction', 'transaction_date' => '2026-11-30'];

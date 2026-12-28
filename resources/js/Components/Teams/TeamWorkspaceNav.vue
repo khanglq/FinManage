@@ -25,7 +25,7 @@ const tabs = computed(() => [
     { key: 'contributions', label: t('team_contributions', 'Đóng quỹ'), href: `${basePath.value}/contributions`, permission: 'teams.contributions.view' },
     { key: 'settlements', label: t('team_settlements', 'Quyết toán'), href: `${basePath.value}/settlements`, permission: 'teams.settlements.view' },
     { key: 'members', label: t('members', 'Thành viên'), href: `${basePath.value}/members`, permission: 'teams.members.manage' },
-    { key: 'reports', label: t('reports', 'Báo cáo'), href: `${basePath.value}/reports`, permission: 'reports.view' },
+    { key: 'reports', label: t('reports', 'Báo cáo'), href: `${basePath.value}/reports/hub`, activePrefix: `${basePath.value}/reports`, permission: 'reports.view' },
 ].filter((tab) => permissionSet.value.has(tab.permission)));
 const teamOptions = computed(() => teams.value.map((team) => ({
     value: String(team.code),
@@ -34,7 +34,8 @@ const teamOptions = computed(() => teams.value.map((team) => ({
 
 function isActive(tab) {
     const path = page.url.split('?')[0];
-    return tab.exact ? path === tab.href : path === tab.href || path.startsWith(`${tab.href}/`);
+    const prefix = tab.activePrefix || tab.href;
+    return tab.exact ? path === prefix : path === prefix || path.startsWith(`${prefix}/`);
 }
 </script>
 

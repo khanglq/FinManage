@@ -37,6 +37,7 @@ class TransactionCurrencyCompatibilityTest extends TestCase
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
         $otherScope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($other);
         $account = Account::create(['finance_scope_id' => $scope->id, 'name' => 'Wallet', 'currency' => 'VND']);
+        $otherScope->update(['currency_code' => 'USD']);
         $otherAccount = Account::create(['finance_scope_id' => $otherScope->id, 'name' => 'Other', 'currency' => 'USD']);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expense', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Leaf', 'depth' => 1, 'path' => '/test/']);
@@ -55,7 +56,7 @@ class TransactionCurrencyCompatibilityTest extends TestCase
                 'transaction_date' => '2026-11-28',
             ]);
             if ($name === 'Snapshot') {
-                $transaction->forceFill(['currency_snapshot' => 'USD'])->save();
+                DB::table('transactions')->where('id', $transaction->id)->update(['currency_snapshot' => 'USD']);
             } elseif ($name === 'Legacy') {
                 DB::table('transactions')->where('id', $transaction->id)->update(['currency_snapshot' => null]);
             }
@@ -106,6 +107,7 @@ class TransactionCurrencyCompatibilityTest extends TestCase
     {
         $user = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
+        $scope->update(['currency_code' => 'USD']);
         $account = Account::create(['finance_scope_id' => $scope->id, 'name' => 'Dollar wallet', 'currency' => 'USD']);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expense', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Leaf', 'depth' => 1, 'path' => '/test/']);

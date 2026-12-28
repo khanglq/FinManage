@@ -58,8 +58,8 @@ const recentProjectRows = computed(() => props.project_overview?.recent_transact
 const transactionTypeLabels = computed(() => ({
     income: t('income', 'Thu'),
     expense: t('expense', 'Chi'),
-    upcoming_income: t('upcoming_income', 'Thu sắp tới'),
-    upcoming_expense: t('upcoming_expense', 'Chi sắp tới'),
+    upcoming_income: t('upcoming_income', 'Thu dự kiến'),
+    upcoming_expense: t('upcoming_expense', 'Chi dự kiến'),
 }));
 const accountTypeLabels = computed(() => ({
     cash: t('cash', 'Tiền mặt'),
@@ -124,10 +124,10 @@ const budgetTone = (budget) => {
                 <MetricCard :label="t('balance_delta', 'Chênh lệch')" :value="totals.balance" :currency="currency" tone="info" :icon="Scale" signed :helper="periodLabel" />
             </div>
             <div class="col-sm-6 col-xl-3">
-                <MetricCard :label="t('upcoming_income', 'Thu sắp tới')" :value="totals.upcoming_income_total" :currency="currency" tone="neutral" :icon="CalendarClock" :helper="t('not_recorded', 'Chưa ghi nhận')" />
+                <MetricCard :label="t('upcoming_income', 'Thu dự kiến')" :value="totals.upcoming_income_total" :currency="currency" tone="neutral" :icon="CalendarClock" :helper="t('not_recorded', 'Chưa ghi nhận')" />
             </div>
             <div class="col-sm-6 col-xl-3">
-                <MetricCard :label="t('upcoming_expense', 'Chi sắp tới')" :value="totals.upcoming_expense_total" :currency="currency" tone="warning" :icon="CalendarClock" :helper="t('needs_follow_up', 'Cần theo dõi')" />
+                <MetricCard :label="t('upcoming_expense', 'Chi dự kiến')" :value="totals.upcoming_expense_total" :currency="currency" tone="warning" :icon="CalendarClock" :helper="t('needs_follow_up', 'Cần theo dõi')" />
             </div>
         </section>
         <section v-if="can('accounts.view')" class="row g-3 mb-3"><div class="col-sm-6 col-xl-3"><MetricCard :label="t('account_total', 'Tổng tài khoản')" :value="summary.account_balance_total ?? '—'" :money="summary.account_balance_total != null" :currency="summary.account_balance_currency" tone="neutral" :icon="WalletCards" :helper="t('current_balance', 'Số dư hiện tại')" /></div></section>
@@ -188,7 +188,7 @@ const budgetTone = (budget) => {
                                 </thead>
                                 <tbody>
                                     <tr v-for="transaction in recentProjectRows" :key="transaction.id">
-                                        <td>{{ dateValue(transaction.transaction_date) }}</td>
+                                        <td>{{ dateValue(transaction.display_date) }}</td>
                                         <td>
                                             <Link :href="`/projects/${encodeURIComponent(transaction.project_code)}`" class="fw-semibold">{{ transaction.project_code || transaction.project_name }}</Link>
                                             <div class="small text-muted">{{ transaction.account || '—' }}</div>
@@ -247,7 +247,7 @@ const budgetTone = (budget) => {
                             </thead>
                             <tbody>
                                 <tr v-for="item in recent_transactions" :key="item.id">
-                                    <td>{{ dateValue(item.transaction_date) }}</td>
+                                    <td>{{ dateValue(item.type?.startsWith('upcoming_') ? item.due_date : item.transaction_date) }}</td>
                                     <td>
                                         <div class="fw-semibold">{{ item.name }}</div>
                                         <div class="small text-muted">{{ item.sub_category?.category?.name }} / {{ item.sub_category?.name }}</div>
@@ -316,7 +316,7 @@ const budgetTone = (budget) => {
 
         <div v-if="can('calendar.view')" class="row g-3 mb-3">
             <div class="col-12">
-                <ContentCard :title="t('month_calendar', 'Lịch trong tháng')" :subtitle="t('month_calendar_subtitle', 'Giao dịch và khoản sắp tới')" data-testid="dashboard-calendar-preview">
+                <ContentCard :title="t('month_calendar', 'Lịch trong tháng')" :subtitle="t('month_calendar_subtitle', 'Giao dịch và khoản dự kiến')" data-testid="dashboard-calendar-preview">
                     <FinanceCalendar :events="calendar_preview" compact />
                     <EmptyState v-if="calendar_preview.length === 0" :title="t('empty_month_events', 'Chưa có sự kiện tháng này')" />
                 </ContentCard>

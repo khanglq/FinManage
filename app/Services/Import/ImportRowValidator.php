@@ -13,6 +13,8 @@ use App\Models\SubCategory;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
 use App\Services\Finance\MoneyAmountPrecision;
+use App\Services\Scopes\LocalDateAnchor;
+use App\Services\Scopes\ScopeDateError;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -23,18 +25,35 @@ final class ImportRowValidator
     {
         abort_unless(($project === null) !== ($organization === null), 404);
         abort_if($organization !== null && $organization->type !== FinanceScopeType::Organization, 404);
-        foreach (['sub_category_id', 'global_sub_category_id', 'project_sub_category_id', 'due_date', 'reference', 'description'] as $field) {
+        foreach (['sub_category_id', 'global_sub_category_id', 'project_sub_category_id', 'transaction_date', 'due_date', 'reference', 'description'] as $field) {
             if (($data[$field] ?? null) === '') {
                 $data[$field] = null;
             }
         }
         $rules = $project ? StoreProjectTransactionRequest::transactionRules() : StoreTransactionRequest::transactionRules();
         $data = Validator::make($data, $rules)->validate();
+        if (in_array($data['type'], ['upcoming_income', 'upcoming_expense'], true)) {
+            $data['transaction_date'] = null;
+        }
         $scope = $project ? FinanceContext::project($project) : FinanceContext::organization($organization);
+        $timezone = (string) FinanceScope::query()->whereKey($scope->financeScopeId())->value('business_timezone');
+        foreach (['transaction_date', 'due_date'] as $dateField) {
+            if (empty($data[$dateField])) continue;
+            try {
+                LocalDateAnchor::fromUserDate((string) $data[$dateField], $timezone);
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages([$dateField => ScopeDateError::message((string) $data[$dateField], $timezone)]);
+            }
+        }
         $account = Account::query()->where('finance_scope_id', $scope->financeScopeId())
             ->where('is_active', true)->whereKey($data['account_id'])->first();
         if (! $account || ! $account->currency || ($project && (int) $account->project_id !== (int) $project->id)) {
             throw ValidationException::withMessages(['account_id' => __('validation.exists', ['attribute' => 'account_id'])]);
+        }
+
+        $scopeCurrency = FinanceScope::query()->whereKey($scope->financeScopeId())->value('currency_code');
+        if ($scopeCurrency === null || $scopeCurrency !== strtoupper(trim((string) $account->currency))) {
+            throw ValidationException::withMessages(['account_id' => __('lang.transaction_currency_mismatch')]);
         }
 
         $field = 'sub_category_id';

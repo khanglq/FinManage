@@ -1,0 +1,4 @@
+Legacy goal fixture
+Currency USD
+Before goal-history tracking, 3 USD had been deposited.
+The goal currently has 5 USD deposited, including a subsequent recorded deposit of 2 USD.

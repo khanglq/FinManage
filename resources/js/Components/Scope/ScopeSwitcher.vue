@@ -83,6 +83,7 @@ const activeSubtitle = computed(() => {
             data-bs-toggle="dropdown"
             aria-expanded="false"
             data-testid="scope-switcher-trigger"
+            :title="t('change_workspace', 'Chuyển vùng làm việc')"
         >
             <ScopeBadge :kind="active.kind" />
             <span class="scope-switcher-copy">

@@ -10,6 +10,8 @@ use App\Models\TransactionImportBatch;
 use App\Models\User;
 use App\Modules\Cashbook\Application\RecordTransaction;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Projects\ProjectScopeWriteLock;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
@@ -30,29 +32,33 @@ final class CommitImport
         $scope = $this->access->authorize($actor, $project, $organization);
         $batch = $this->lookup->handle($actor, $project, $batchId, $organization);
         $this->assertOwnerAndDigest($batch, $actor, $project, $scope, $digest);
-        if ($batch->status === 'committed') {
-            return $batch;
+        if ($batch->status !== 'committed') {
+            $this->assertReady($batch);
+            $this->validatedRows($batch, $actor, $project, $organization);
         }
-        $this->assertReady($batch);
-        $this->validatedRows($batch, $actor, $project, $organization);
 
-        return DB::transaction(function () use ($actor, $project, $batchId, $digest, $organization): TransactionImportBatch {
-            if (DB::getDriverName() === 'sqlite') {
-                DB::table('transaction_import_batches')->where('id', $batchId)->update(['id' => DB::raw('id')]);
+        return DB::transaction(function () use ($actor, $project, $batchId, $digest, $organization, $scope): TransactionImportBatch {
+            if ($project) {
+                [$project, $lockedScope] = app(ProjectScopeWriteLock::class)->acquire($project, false);
+            } else {
+                app(ScopeWriteFence::class)->run([(int) $scope->id], static fn () => null, didWrite: static fn (): bool => false);
+                $lockedScope = FinanceScope::query()->whereKey($scope->id)->lockForUpdate()->firstOrFail();
             }
             $batch = TransactionImportBatch::query()->lockForUpdate()->findOrFail($batchId);
             $actor = User::query()->findOrFail($actor->id);
             $scope = $this->access->authorize($actor, $project, $organization);
+            abort_unless((int) $scope->id === (int) $lockedScope->id, 409);
             $this->assertOwnerAndDigest($batch, $actor, $project, $scope, $digest);
             if ($batch->status === 'committed') {
                 return $batch;
             }
             $this->assertReady($batch);
-
-            if ($project) {
-                $project = Project::query()->lockForUpdate()->findOrFail($project->id);
+            $snapshot = $batch->validation_snapshot['__scope_settings'] ?? null;
+            if (! app(ImportScopeVersion::class)->matches($snapshot, $lockedScope, $project)) {
+                throw ValidationException::withMessages(['batch' => __('lang.import_scope_settings_changed')]);
             }
-            $scope = FinanceScope::query()->whereKey($scope->id)->lockForUpdate()->firstOrFail();
+
+            $scope = $lockedScope;
             if ($project) {
                 app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
             } else {
@@ -89,7 +95,7 @@ final class CommitImport
             $batch->forceFill(['status' => 'committed', 'transaction_ids' => $ids, 'committed_at' => now()])->save();
 
             return $batch->refresh();
-        });
+        }, attempts: 3);
     }
 
     private function assertOwnerAndDigest(TransactionImportBatch $batch, User $actor, ?Project $project, FinanceScope $scope, string $digest): void

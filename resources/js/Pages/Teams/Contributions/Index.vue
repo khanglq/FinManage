@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../../composables/scopeDate.js';
 import { useQuickCreate } from '../../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
 import axios from 'axios';
@@ -17,6 +19,7 @@ import EmptyState from '../../../Components/Ui/EmptyState.vue';
 import StatusBadge from '../../../Components/Ui/StatusBadge.vue';
 import { useI18nText } from '../../../i18n';
 
+const scopePage = useScopePage();
 const props = defineProps({
     team: { type: Object, required: true },
     contributions: { type: Object, required: true },
@@ -40,11 +43,57 @@ const recordForm = useForm({
     idempotency_key: '',
     contributor_user_id: '',
     amount: '',
-    contributed_at: new Date().toISOString().slice(0, 10),
+    contributed_at: scopeBusinessToday(scopePage.props.activeScope),
+    date_resolutions: {},
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion,
     team_account_id: '',
     team_sub_category_id: '',
     note: '',
 });
+const dateChoice = ref({ time: '00:00', candidates: [], message: '', loading: false });
+
+function resetDateChoice() {
+    recordForm.date_resolutions = {};
+    dateChoice.value = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices() {
+    const state = dateChoice.value;
+    const date = recordForm.contributed_at;
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    recordForm.date_resolutions = {};
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const { data } = await axios.get(`/teams/${encodeURIComponent(props.team.code)}/contributions/date-resolution`, {
+            params: { date, time, scope_settings_version: recordForm.scope_settings_version },
+        });
+        if (dateChoice.value !== state || recordForm.contributed_at !== date || state.time !== time.slice(0, 5)) return;
+        if (!data.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (data.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!data.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = data.candidates;
+            state.message = t(data.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch (error) {
+        state.message = error.response?.data?.errors?.scope_settings_version?.[0] || error.response?.data?.errors?.time?.[0] || t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(offset) {
+    recordForm.date_resolutions = { contributed_at: { time: `${dateChoice.value.time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const rejectForm = useForm({
     reason: '',
 });
@@ -77,8 +126,10 @@ function fallbackUuid() {
 
 function openRecordForm() {
     recordForm.reset();
+    resetDateChoice();
     recordForm.idempotency_key = newIdempotencyKey();
-    recordForm.contributed_at = new Date().toISOString().slice(0, 10);
+    recordForm.contributed_at = scopeBusinessToday(scopePage.props.activeScope);
+    recordForm.scope_settings_version = scopePage.props.activeScope?.settingsVersion;
     recordForm.clearErrors();
     showRecordForm.value = true;
 }
@@ -86,6 +137,7 @@ function openRecordForm() {
 function closeRecordForm() {
     showRecordForm.value = false;
     recordForm.reset();
+    resetDateChoice();
     recordForm.clearErrors();
 }
 
@@ -263,6 +315,7 @@ useQuickCreate('record', ['1'], () => { if (props.can_record && props.settings.i
             @close="closeRecordForm"
             @submit="submitRecordedContribution"
         >
+            <div v-if="recordForm.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ recordForm.errors.scope_settings_version }}</div>
             <div v-if="recordForm.errors.team || recordForm.errors.team_id" class="alert alert-warning" role="alert">
                 {{ recordForm.errors.team || recordForm.errors.team_id }}
             </div>
@@ -277,10 +330,11 @@ useQuickCreate('record', ['1'], () => { if (props.can_record && props.settings.i
                 </div>
                 <div class="col-md-6">
                     <FormField id="team-contribution-date" :label="t('date', 'Ngày')" :error="recordForm.errors.contributed_at" required>
-                        <input id="team-contribution-date" v-model="recordForm.contributed_at" class="form-control" type="date" data-testid="team-contribution-date">
+                        <input id="team-contribution-date" v-model="recordForm.contributed_at" class="form-control" type="date" data-testid="team-contribution-date" @input="resetDateChoice">
                     </FormField>
                 </div>
             </div>
+
             <template v-if="can_override_dimensions">
                 <FormField id="team-contribution-account" :label="t('team_receiving_account', 'Account Team nhận')" :error="recordForm.errors.team_account_id">
                     <AppSelect id="team-contribution-account" v-model="recordForm.team_account_id" :options="accountOptions" searchable can-clear />

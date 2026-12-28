@@ -6,6 +6,8 @@ use App\Services\Backup\PrivateFileLock;
 use App\Enums\FinanceScopeType;
 use App\Infrastructure\Auth\ScopedPermissionReadLock;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Projects\ProjectScopeWriteLock;
+use App\Services\Scopes\ScopeWriteFence;
 use App\Models\FinanceScope;
 use App\Models\Project;
 use App\Models\TransactionImportBatch;
@@ -39,13 +41,12 @@ final class PreviewImport
         }
 
         return DB::transaction(function () use ($actor, $project, $organization, $scope, $parsed, $limits, $contents, $originalName): TransactionImportBatch {
-            if (DB::getDriverName() === 'sqlite') {
-                DB::table('finance_scopes')->where('id', $scope->id)->update(['id' => DB::raw('id')]);
-            }
             if ($project) {
-                $project = Project::query()->lockForUpdate()->findOrFail($project->id);
+                [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project, false);
+            } else {
+                app(ScopeWriteFence::class)->run([(int) $scope->id], static fn () => null, didWrite: static fn (): bool => false);
+                $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scope->id);
             }
-            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scope->id);
             if ($project) {
                 abort_unless($project->status === 'active', 404);
                 app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
@@ -59,7 +60,7 @@ final class PreviewImport
             abort_unless($permissions->allows($actor, $scope, 'transactions.import') && $permissions->allows($actor, $scope, 'transactions.create'), 403);
 
             $errors = $parsed['errors'];
-            $snapshot = [];
+            $snapshot = ['__scope_settings' => app(ImportScopeVersion::class)->capture($scope, $project)];
             foreach ($parsed['rows'] as $row) {
                 try {
                     $validated = $this->rowValidator->validate($actor, $project, $row['data'], $project ? null : $scope);
@@ -86,7 +87,7 @@ final class PreviewImport
                 'transaction_ids' => [], 'row_limit' => $limits->maxRows,
                 'byte_limit' => $limits->maxBytes, 'expires_at' => now()->addHours($limits->ttlHours),
             ]);
-        });
+        }, attempts: 3);
     }
 
     private function storeNewFile(string $key, string $contents): void

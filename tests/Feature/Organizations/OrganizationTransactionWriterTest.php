@@ -24,6 +24,82 @@ class OrganizationTransactionWriterTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_organization_transaction_accepts_explicit_local_time_when_midnight_is_skipped(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $user = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($user, ['name' => 'DST organization', 'code' => 'dst-org', 'business_timezone' => 'America/Sao_Paulo']);
+        $role = Role::query()->where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail();
+        $role->givePermissionTo(['transactions.create', 'transactions.view']);
+        $account = Account::create(['finance_scope_id' => $org->id, 'created_by_user_id' => $user->id, 'name' => 'Wallet', 'currency' => 'VND', 'opening_balance' => '0', 'is_active' => true]);
+        $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
+        $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Leaf', 'is_active' => true]);
+        RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
+        $payload = ['account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
+            'name' => 'Org DST gap', 'amount' => '100', 'transaction_date' => '2018-11-04', 'scope_settings_version' => 0,
+            'date_resolutions' => ['transaction_date' => ['time' => '01:00:00', 'offset_seconds' => -7200]]];
+        $params = ['date' => '2018-11-04', 'time' => '01:00:00', 'scope_settings_version' => 0];
+        $this->actingAs($user)->getJson('/organizations/'.$org->code.'/date-resolution?'.http_build_query($params))
+            ->assertOk()->assertJsonPath('timezone', 'America/Sao_Paulo')->assertJsonCount(1, 'candidates');
+        $this->getJson('/organizations/'.$org->code.'/date-resolution?'.http_build_query([...$params, 'scope_settings_version' => 1]))
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->actingAs($user)->postJson('/organizations/'.$org->code.'/transactions', $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $transaction = Transaction::query()->where('finance_scope_id', $org->id)->where('name', 'Org DST gap')->firstOrFail();
+        $this->assertDatabaseHas('scope_time_anchors', ['scope_id' => $org->id, 'entity_type' => 'transaction',
+            'entity_id' => $transaction->id, 'field_key' => 'transaction_date', 'source_kind' => 'explicit_local',
+            'origin_offset_seconds' => -7200, 'instant_utc' => '2018-11-04 03:00:00.000000']);
+        $outsider = User::factory()->create(['status' => 'active']);
+        $this->actingAs($outsider)->getJson('/organizations/'.$org->code.'/date-resolution?'.http_build_query($params))->assertNotFound();
+    }
+
+    public function test_organization_transaction_forms_reject_obsolete_scope_settings(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $user = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($user, ['name' => 'Timezone test', 'code' => 'tz-org']);
+        $role = Role::query()->where('finance_scope_id', $org->id)->where('name', 'organization-owner')->firstOrFail();
+        $role->givePermissionTo(['transactions.create', 'transactions.update', 'transactions.view', 'transactions.pay']);
+        $account = Account::create(['finance_scope_id' => $org->id, 'created_by_user_id' => $user->id,
+            'name' => 'Wallet', 'currency' => 'VND', 'opening_balance' => '0', 'is_active' => true]);
+        $category = Category::create(['finance_scope_id' => $org->id, 'name' => 'Expense', 'type' => 'expense', 'is_active' => true]);
+        $leaf = SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $category->id, 'name' => 'Leaf', 'is_active' => true]);
+        RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
+        $payload = ['account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
+            'name' => 'Old organization form', 'amount' => '100', 'transaction_date' => '2026-12-01'];
+        $url = '/organizations/'.$org->code.'/transactions';
+        $this->actingAs($user)->post($url, $payload)->assertSessionHasNoErrors();
+        $transaction = Transaction::where('name', 'Old organization form')->firstOrFail();
+        $this->post($url, [...$payload, 'type' => 'upcoming_expense', 'name' => 'Organization scheduled'])->assertSessionHasNoErrors();
+        $scheduled = Transaction::where('name', 'Organization scheduled')->firstOrFail();
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $org->id)->update(['settings_version' => 1]);
+        $this->postJson($url, [...$payload, 'name' => 'Rejected organization create', 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->putJson($url.'/'.$transaction->id, [...$payload, 'name' => 'Rejected organization edit', 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('Old organization form', $transaction->fresh()->name);
+        $payment = ['account_id' => $account->id, 'payment_date' => '2026-12-01'];
+        $this->postJson($url.'/'.$scheduled->id.'/pay', [...$payment, 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertSame('upcoming', $scheduled->fresh()->status);
+        $this->post($url.'/'.$scheduled->id.'/pay', [...$payment, 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->post($url.'/'.$scheduled->id.'/pay', [...$payment, 'scope_settings_version' => 0])->assertSessionHasNoErrors();
+        $injected = false;
+        \Illuminate\Support\Facades\DB::listen(function ($query) use (&$injected, $org): void {
+            if ($injected || ! str_contains(strtolower($query->sql), 'finance_scopes')) return;
+            if (! collect(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS))->contains(
+                fn ($frame) => ($frame['class'] ?? null) === \App\Http\Middleware\ReadOrganizationFinanceSnapshot::class)) return;
+            $active = \Inertia\Inertia::getShared('activeScope');
+            if (! is_array($active) || ($active['kind'] ?? null) !== 'organization' || (int) ($active['id'] ?? 0) !== (int) $org->id) return;
+            $active['settingsVersion'] = 0;
+            \Inertia\Inertia::share('activeScope', $active);
+            $injected = true;
+        });
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('activeScope.settingsVersion', 1));
+        $this->assertTrue($injected);
+        $this->put($url.'/'.$transaction->id, [...$payload, 'name' => 'Fresh organization form', 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->assertSame('Fresh organization form', $transaction->fresh()->name);
+    }
+
     public function test_system_role_alone_cannot_access_default_organization_finance(): void
     {
         $this->seed(PermissionSeeder::class);

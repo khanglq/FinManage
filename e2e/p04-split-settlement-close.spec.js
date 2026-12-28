@@ -1,0 +1,43 @@
+import { expect, test } from '@playwright/test';
+import { loginAs } from './support.js';
+
+test('saving an unchanged allocation permits closing the period and a closed allocation cannot be removed', async ({ page }) => {
+    const email = process.env.E2E_SPLIT_OWNER;
+    const team = process.env.E2E_SPLIT_TEAM;
+    test.skip(!email || !team || !/^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.E2E_BASE_URL || ''),
+        'Requires an isolated prepared Team/Personal fixture.');
+    await loginAs(page, email);
+    const expense = page.getByTestId('team-transaction-table').getByRole('row').filter({ hasText: 'Edge obligation' });
+    const edit = expense.getByTitle(/^(Sửa|Edit)$/);
+    const enabled = page.getByTestId('team-splits-enabled');
+    const save = page.getByTestId('modal-primary-action');
+    await page.goto(`/teams/${team}/transactions`);
+    await edit.click();
+    await expect(enabled).toBeChecked();
+    await save.click();
+    await expect(enabled).toBeHidden();
+    await expect(expense.locator('details')).toContainText('v1');
+    await page.goto(`/teams/${team}/settlements`);
+    await page.getByTestId('team-close-settlement').click();
+    const modal = page.getByTestId('team-close-settlement-modal');
+    await modal.locator('#settlement-period-start').fill('2026-07-01');
+    await modal.locator('#settlement-period-end').fill('2026-07-31');
+    await modal.getByTestId('modal-primary-action').click();
+    await expect(modal.getByTestId('team-settlement-preview')).toBeVisible();
+    await expect(modal.getByTestId('team-settlement-preview')).toContainText('Edge obligation');
+    await expect(modal.getByTestId('team-settlement-preview')).toContainText(/100\s*VND/);
+    const response = page.waitForResponse((item) => item.url().includes('/settlements/close') && item.request().method() === 'POST');
+    await modal.getByTestId('modal-primary-action').click();
+    expect((await response).status()).toBeLessThan(400);
+    const debt = page.getByTestId('team-settlement-table').getByRole('row').filter({ hasText: 'P04 Edge Member' });
+    await expect(debt).toHaveCount(1);
+    await expect(debt).toContainText(/100\s*VND/);
+    await page.goto(`/teams/${team}/transactions`);
+    await edit.click();
+    await enabled.uncheck();
+    await save.click();
+    await expect(page.getByTestId('team-split-error')).toContainText(/đã đưa vào quyết toán|already included in a settlement/i);
+    await page.reload();
+    await edit.click();
+    await expect(enabled).toBeChecked();
+});

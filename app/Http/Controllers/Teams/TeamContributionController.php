@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Teams;
 
 use App\Finance\FinanceContext;
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Teams\Concerns\ReadsTeamSnapshot;
 use App\Http\Requests\Teams\RecordTeamContributionRequest;
 use App\Http\Requests\Teams\RejectTeamContributionRequest;
 use App\Models\Account;
@@ -23,6 +24,7 @@ use Inertia\Response;
 
 class TeamContributionController extends Controller
 {
+    use ReadsTeamSnapshot;
     public function __construct(
         private readonly TeamContributionService $contributions,
         private readonly TeamContributionSettingService $settings,
@@ -30,11 +32,16 @@ class TeamContributionController extends Controller
 
     public function index(Request $request, FinanceScope $team): Response
     {
+        return $this->teamReadSnapshot($request, $team, 'teams.contributions.view', fn (FinanceScope $current): Response => $this->listing($request, $current));
+    }
+
+    private function listing(Request $request, FinanceScope $team): Response
+    {
         $user = $request->user();
-        $canRecord = $user->can('teams.contributions.record');
-        $canConfirm = $user->can('teams.contributions.confirm');
+        $canRecord = $team->status === 'active' && $user->can('teams.contributions.record');
+        $canConfirm = $team->status === 'active' && $user->can('teams.contributions.confirm');
         $canViewAccounts = $user->can('accounts.view');
-        $canManageSettings = $user->can('teams.contributions.settings.manage');
+        $canManageSettings = $team->status === 'active' && $user->can('teams.contributions.settings.manage');
         $canOverrideDimensions = $canRecord
             && $user->can('accounts.view')
             && $user->can('categories.view');
@@ -150,6 +157,13 @@ class TeamContributionController extends Controller
             'can_manage_settings' => $canManageSettings,
             'can_override_dimensions' => $canOverrideDimensions,
         ]);
+    }
+
+    public function dateResolution(Request $request, FinanceScope $team): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'], 'time' => ['required', 'date_format:H:i:s'],
+            'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        return response()->json($this->contributions->recordedDateResolution($request->user(), $team, $data['date'], $data['time'], $data['scope_settings_version']));
     }
 
     public function record(

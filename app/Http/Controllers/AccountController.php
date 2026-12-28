@@ -17,7 +17,6 @@ use App\Services\Finance\AccountBalanceSummary;
 use App\Services\Finance\TransactionCurrencyReader;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use Brick\Math\BigDecimal;
-use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -175,7 +174,13 @@ class AccountController extends Controller
      */
     private function monthlyActivity(Request $request, Account $account): array
     {
-        $firstMonth = CarbonImmutable::now()->startOfMonth()->subMonths(5);
+        $scope = $request->attributes->get('financeScope');
+        try {
+            $firstMonth = app(\App\Services\Scopes\BusinessClock::class)
+                ->localInstant($scope?->business_timezone)->startOfMonth()->subMonths(5);
+        } catch (\InvalidArgumentException) {
+            abort(409, __('lang.business_timezone_unknown'));
+        }
         $transactions = app(CategoryScopeService::class)->includingArchived()->applyToTransactions(
             Transaction::query(), $request->user(), FinanceContext::organization($request->attributes->get('financeScope')))
             ->where('account_id', $account->id)

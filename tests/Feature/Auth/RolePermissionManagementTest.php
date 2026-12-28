@@ -208,7 +208,7 @@ class RolePermissionManagementTest extends TestCase
             'guard_name' => 'web',
             'display_name' => 'Backup Role Manager',
         ]);
-        $backupRole->givePermissionTo('settings.roles.manage');
+        $backupRole->givePermissionTo(['settings.roles.manage', 'settings.users.manage']);
         $backupManager->assignRole($backupRole);
         $adminRole = Role::where('name', 'admin')->firstOrFail();
 
@@ -301,6 +301,7 @@ class RolePermissionManagementTest extends TestCase
         $user->assignRole($role);
 
         $this->actingAs($user)->patch('/settings/application', [
+            'catalog_version' => 1,
             'company' => 'Permission Managed Company',
             'currency' => 'VND',
             'amount_decimals' => 3,

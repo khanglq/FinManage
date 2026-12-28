@@ -74,6 +74,7 @@ class BudgetController extends Controller
         }
         if (! $budget) {
             $budget = new Budget([
+                'finance_scope_id' => app(\App\Services\Scopes\DefaultOrganizationScopeService::class)->id(),
                 'period_start' => $periodStart,
                 'scope_key' => $scopeKey,
             ]);
@@ -108,7 +109,7 @@ class BudgetController extends Controller
         $data = $this->validatedData($request);
         $categoryScopeService->assertAllowsSubCategory($request->user(), (int) $data['sub_category_id']);
         app(BudgetCategoryGuard::class)->assertAssignable((int) $data['sub_category_id'], (int) $budget->sub_category_id, 'sub_category_id');
-        $periodStart = Carbon::parse($data['period_start'])->startOfMonth()->toDateString();
+        $periodStart = $budget->periodStartForEdit($data['period_start']);
         $scopeKey = Budget::scopeKeyFor(null, (int) $data['sub_category_id']);
         $duplicate = Budget::withTrashed()
             ->whereKeyNot($budget->id)

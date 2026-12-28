@@ -86,7 +86,16 @@ return [
             'required' => 'Trường số tiền là bắt buộc.',
             'numeric' => 'Trường số tiền phải là một số.',
         ],
-        'transaction_date' => ['date' => 'Trường ngày giao dịch phải là ngày hợp lệ.'],
+        'due_date' => [
+            'required' => 'Ngày dự kiến giao dịch là bắt buộc.',
+            'required_if' => 'Ngày dự kiến giao dịch là bắt buộc.',
+            'date' => 'Ngày dự kiến giao dịch phải là ngày hợp lệ.',
+        ],
+        'transaction_date' => [
+            'required' => 'Ngày giao dịch là bắt buộc.',
+            'required_unless' => 'Ngày giao dịch là bắt buộc.',
+            'date' => 'Trường ngày giao dịch phải là ngày hợp lệ.',
+        ],
     ],
     'attributes' => [
         'account_id' => 'tài khoản',

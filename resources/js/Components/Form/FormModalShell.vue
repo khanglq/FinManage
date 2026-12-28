@@ -14,8 +14,9 @@ const props = defineProps({
     submitText: { type: String, default: '' },
     testid: { type: String, default: '' },
     guardForm: { type: Object, default: null },
+    backText: { type: String, default: '' },
 });
-const emit = defineEmits(['close', 'submit']);
+const emit = defineEmits(['close', 'submit', 'back']);
 const formId = computed(() => `${props.testid || 'app-modal'}-form`);
 const { t } = useI18nText();
 const page = usePage();
@@ -69,6 +70,7 @@ function changeScope(event) {
                 <option v-for="option in options" :key="`${option.kind}-${option.id}`" :value="option.href">{{ option.name }}</option>
             </select>
             <button class="btn btn-light" type="button" data-testid="modal-cancel-action" @click="close">{{ t('cancel', 'Cancel') }}</button>
+            <button v-if="backText" class="btn btn-outline-secondary" type="button" :disabled="processing" data-testid="modal-back-action" @click="emit('back')">{{ backText }}</button>
             <button class="btn btn-primary" :form="formId" :disabled="processing" data-testid="modal-primary-action">{{ submitText || t('save', 'Save') }}</button>
         </template>
     </AppModal>

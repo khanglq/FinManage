@@ -65,6 +65,9 @@ test('organization settings navigation is restricted to its active owner', () =>
     assert.equal(find(), undefined);
     page.props.activeScope.isOwner = true;
     assert.equal(find()?.href, '/organizations/ACME/settings');
+    page.props.activeScope.isOwner = false;
+    page.props.activeScope.timezoneChangeAvailable = true;
+    assert.equal(find()?.href, '/organizations/ACME/settings');
 });
 
 test('archived organization remains readable but hides write actions', () => {
@@ -106,6 +109,8 @@ test('team settings opens the scoped settings page with its own permission', () 
     assert.equal(find()?.href, '/teams/TEAM/settings');
     page.props.activeScope.capabilities = ['teams.contributions.view'];
     assert.equal(find(), undefined);
+    page.props.activeScope.timezoneChangeAvailable = true;
+    assert.equal(find()?.href, '/teams/TEAM/settings');
 });
 
 test('project and team quick actions require permission to view their destination', () => {
@@ -249,6 +254,14 @@ test('team contribution shortcut requires view and record permissions', () => {
     assert.equal(find(), undefined);
     page.props.activeScope.capabilities.push('teams.contributions.view');
     assert.ok(find());
+});
+
+test('archived teams do not expose write shortcuts', () => {
+    const page = { props: { activeScope: { kind: 'team', id: 7, code: 'TEAM', writable: false,
+        capabilities: ['transactions.view', 'transactions.create', 'teams.contributions.view', 'teams.contributions.record'] } } };
+    assert.deepEqual(getQuickActionsForScope(page), []);
+    page.props.activeScope.writable = true;
+    assert.ok(getQuickActionsForScope(page).some(item => item.key === 'team-transaction'));
 });
 
 test('organization navigation is rooted at its code when its entry is a report', () => {

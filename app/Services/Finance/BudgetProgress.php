@@ -19,7 +19,15 @@ final class BudgetProgress
             throw ValidationException::withMessages(['currency_snapshot' => __('lang.budget_currency_immutable')]);
         }
 
-        $currency = $current ?: ($requested ?: null);
+        $scopeCurrency = \App\Models\FinanceScope::query()->whereKey($budget->finance_scope_id)->value('currency_code');
+        if ($scopeCurrency === null && (! $budget->exists || $budget->isDirty('amount'))) {
+            throw ValidationException::withMessages(['currency_snapshot' => __('lang.scope_currency_unreconciled')]);
+        }
+        if ($scopeCurrency !== null && (($requested !== '' && $requested !== $scopeCurrency)
+            || ($current !== '' && $current !== $scopeCurrency))) {
+            throw ValidationException::withMessages(['currency_snapshot' => __('lang.budget_currency_immutable')]);
+        }
+        $currency = $current ?: ($requested ?: $scopeCurrency);
         if ($currency === null && ! $budget->exists) {
             $currency = strtoupper((string) (app(ApplicationSettings::class)->get()['currency'] ?? config('finmanage.currency', 'VND')));
         }

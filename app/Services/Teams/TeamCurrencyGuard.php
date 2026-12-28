@@ -36,15 +36,34 @@ final class TeamCurrencyGuard
             throw new LogicException('Team currency requires an active transaction.');
         }
 
-        $currency = strtoupper(trim((string) ($requested ?: config('finmanage.currency', 'VND'))));
+        $currency = strtoupper(trim((string) ($requested ?: $team->currency_code ?: config('finmanage.currency', 'VND'))));
         $this->inspect($team, $currency, $errorField);
         $metadata = $team->metadata ?? [];
-        if (! array_key_exists('currency', $metadata)) {
+        if ($team->currency_code === null && ! array_key_exists('currency', $metadata)) {
             $metadata['currency'] = $currency;
             $team->update(['metadata' => $metadata]);
         }
 
         return $currency;
+    }
+
+    /** @return array{currency: ?string, status: ?string} */
+    public function forEmptyTotals(FinanceScope $team): array
+    {
+        try {
+            $currency = $this->inspect($team);
+        } catch (ValidationException) {
+            return ['currency' => null, 'status' => 'unknown'];
+        }
+
+        if ($currency === null) {
+            return ['currency' => null, 'status' => 'unset'];
+        }
+        if (! preg_match('/^[A-Z]{3}$/D', $currency)) {
+            return ['currency' => null, 'status' => 'unknown'];
+        }
+
+        return ['currency' => $currency, 'status' => null];
     }
 
     /** Read the canonical currency without changing Team metadata. */
@@ -54,6 +73,9 @@ final class TeamCurrencyGuard
         $historical = Account::withTrashed()->where('finance_scope_id', $team->id)->distinct()->pluck('currency')
             ->concat(Transaction::withTrashed()->where('finance_scope_id', $team->id)->distinct()->pluck('currency_snapshot'));
 
+        if ($team->currency_code !== null) {
+            $historical->push($team->currency_code);
+        }
         if (array_key_exists('currency', $metadata)) {
             $historical->push($metadata['currency']);
         }

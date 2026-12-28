@@ -8,6 +8,7 @@ use App\Enums\TransactionType;
 use App\Finance\FinanceContext;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Teams\Concerns\ResolvesTeamFinanceScope;
+use App\Http\Controllers\Teams\Concerns\ReadsTeamSnapshot;
 use App\Infrastructure\Auth\ScopedPermissionReadLock;
 use App\Models\Account;
 use App\Models\FinanceScope;
@@ -40,6 +41,7 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 class TeamTransactionController extends Controller
 {
     use ResolvesTeamFinanceScope;
+    use ReadsTeamSnapshot;
 
     public function __construct(
         private readonly TeamTransactionSplitService $splitService,
@@ -48,13 +50,41 @@ class TeamTransactionController extends Controller
 
     public function index(Request $request, FinanceScope $team): Response
     {
+        return $this->teamReadSnapshot($request, $team, 'transactions.view', fn (FinanceScope $current): Response => $this->listing($request, $current));
+    }
+
+    public function dateResolution(Request $request, FinanceScope $team): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'],
+            'time' => ['required', 'date_format:H:i:s'], 'scope_settings_version' => ['required', 'integer', 'min:0']]);
         $team = $this->teamScope($request);
+        return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $team->id], function () use ($team, $data) {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $team->id, $data['scope_settings_version']);
+            $zone = (string) FinanceScope::query()->findOrFail($team->id)->business_timezone;
+            try {
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, didWrite: fn (): bool => false,
+            authorizeBeforeConflict: fn () => $this->lockWriteAccess($request, $team, 'transactions.view'));
+    }
+
+    private function listing(Request $request, FinanceScope $team): Response
+    {
         $filters = $request->only(['type', 'account_id', 'search']);
         $query = Transaction::query()
             ->forFinanceScope($team)
             ->withTrashed()
             ->with(['account', 'subCategory.category', 'teamSplits.member:id,name,email', 'teamSplitRevisions.actor:id,name'])
-            ->latest('transaction_date')
+            ->orderByEffectiveDate('desc')
             ->latest('id');
         app(CategoryScopeService::class)->includingArchived()->applyToTransactions($query, $request->user(), FinanceContext::team($team));
         $this->applyFilters($query, $filters);
@@ -87,10 +117,10 @@ class TeamTransactionController extends Controller
                     'name' => $membership->user?->name,
                     'email' => $membership->user?->email,
                 ]),
-            'can_manage' => $request->user()->can('transactions.create'),
-            'can_create' => $request->user()->can('transactions.create'),
-            'can_update' => $request->user()->can('transactions.update'),
-            'can_delete' => $request->user()->can('transactions.delete'),
+            'can_manage' => $team->status === 'active' && $request->user()->can('transactions.create'),
+            'can_create' => $team->status === 'active' && $request->user()->can('transactions.create'),
+            'can_update' => $team->status === 'active' && $request->user()->can('transactions.update'),
+            'can_delete' => $team->status === 'active' && $request->user()->can('transactions.delete'),
         ]);
     }
 
@@ -101,13 +131,14 @@ class TeamTransactionController extends Controller
 
         DB::transaction(function () use ($request, $team, $data): void {
             [$team, $grants] = $this->lockWriteAccess($request, $team, 'transactions.create');
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $team->id, $request->input('scope_settings_version'));
             app(ImportAuthorizationSnapshotGuard::class)->lockMasters([(int) $data['account_id']], [(int) $data['sub_category_id']], $grants);
             $data = $this->validatedData($request, $team->id);
             app(CategoryScopeService::class)->assertAllowsSubCategory($request->user(), (int) $data['sub_category_id'], FinanceContext::team($team));
             $account = Account::query()->where('finance_scope_id', $team->id)->findOrFail($data['account_id']);
             app(TeamCurrencyGuard::class)->assertWritable($team, $account->currency, 'account_id');
             $type = TransactionType::from($data['type']);
-            $transaction = Transaction::query()->create([
+            $transaction = Transaction::query()->make([
                 ...Arr::only($data, [
                     'account_id',
                     'sub_category_id',
@@ -122,9 +153,11 @@ class TeamTransactionController extends Controller
                 'created_by_user_id' => $request->user()->id,
                 'finance_scope_id' => $team->id,
                 'project_id' => null,
+                'transaction_date' => $type->isUpcoming() ? null : $data['transaction_date'],
                 'status' => $type->isUpcoming() ? 'upcoming' : 'settled',
             ]);
 
+            $transaction->chooseDateResolutions($data['date_resolutions'] ?? [])->save();
             $this->splitService->replaceSplits($transaction, $this->splitInput($data), $request->user());
             $this->receiptService->store($transaction, $data['receipt'] ?? null);
         });
@@ -151,6 +184,7 @@ class TeamTransactionController extends Controller
 
         DB::transaction(function () use ($request, $team, $transaction, $data): void {
             [$team, $grants] = $this->lockWriteAccess($request, $team, 'transactions.update');
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $team->id, $request->input('scope_settings_version'));
             $transaction = Transaction::query()->where('finance_scope_id', $team->id)->lockForUpdate()->findOrFail($transaction->id);
             app(ImportAuthorizationSnapshotGuard::class)->lockMasters([(int) $data['account_id']], array_map('intval', array_values(array_filter([
                 $data['sub_category_id'], $transaction->sub_category_id,
@@ -169,7 +203,7 @@ class TeamTransactionController extends Controller
             $account = Account::withTrashed()->where('finance_scope_id', $team->id)->findOrFail($data['account_id']);
             app(TeamCurrencyGuard::class)->assertWritable($team, $account->currency, 'account_id');
             $type = TransactionType::from($data['type']);
-            $transaction->update([
+            $transaction->chooseDateResolutions($data['date_resolutions'] ?? [])->update([
                 ...Arr::only($data, [
                     'account_id',
                     'sub_category_id',
@@ -181,6 +215,7 @@ class TeamTransactionController extends Controller
                     'reference',
                     'description',
                 ]),
+                'transaction_date' => $type->isUpcoming() ? null : $data['transaction_date'],
                 'status' => $type->isUpcoming() ? 'upcoming' : 'settled',
             ]);
             $this->splitService->replaceSplits($transaction, $this->splitInput($data), $request->user());
@@ -188,6 +223,32 @@ class TeamTransactionController extends Controller
         });
 
         return back()->with('success', __('lang.transaction_updated'));
+    }
+
+    public function pay(Request $request, FinanceScope $team, Transaction $transaction): RedirectResponse
+    {
+        $team = $this->teamScope($request);
+        $transaction = $this->teamTransaction($request, $transaction);
+        $data = $request->validate([
+            'account_id' => ['sometimes', 'required', 'integer', 'min:1'],
+            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
+            'date_resolutions' => ['sometimes', 'array:payment_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
+        ]);
+        DB::transaction(function () use ($request, $team, $transaction, $data): void {
+            [$team, $grants] = $this->lockWriteAccess($request, $team, 'transactions.update');
+            $transaction = Transaction::query()->where('finance_scope_id', $team->id)->lockForUpdate()->findOrFail($transaction->id);
+            app(ImportAuthorizationSnapshotGuard::class)->lockMasters([], [(int) $transaction->sub_category_id], $grants);
+            app(CategoryScopeService::class)->authorizeTransaction($request->user(), $transaction, FinanceContext::team($team));
+            app(\App\Actions\Transactions\SettleScheduledTransaction::class)->handle(
+                $transaction, Account::query()->forFinanceScope($team), $data['account_id'] ?? null,
+                $data['payment_date'] ?? null, $request->input('scope_settings_version'), true, $data['date_resolutions'] ?? [],
+            );
+        });
+
+        return back()->with('success', __('lang.transaction_paid'));
     }
 
     public function receipt(Request $request, FinanceScope $team, Transaction $transaction): BinaryFileResponse
@@ -345,8 +406,12 @@ class TeamTransactionController extends Controller
             'type' => ['required', Rule::in(['income', 'expense', 'upcoming_income', 'upcoming_expense'])],
             'name' => ['required', 'string', 'max:255'],
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'],
-            'transaction_date' => ['required', 'date'],
-            'due_date' => ['nullable', 'date'],
+            'transaction_date' => ['required_unless:type,upcoming_income,upcoming_expense', 'nullable', 'date'],
+            'due_date' => ['required_if:type,upcoming_income,upcoming_expense', 'nullable', 'date'],
+            'date_resolutions' => ['sometimes', 'array:transaction_date,due_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
             'reference' => ['nullable', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
             'receipt' => ReceiptValidationRules::rules(),

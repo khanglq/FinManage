@@ -132,17 +132,17 @@ useQuickCreate('create', ['1'], () => { if (props.can_create) openCategory(); })
                                     <div class="small text-muted">{{ category.sub_categories.length }} {{ t('sub_categories', 'phân loại') }}</div>
                                 </div>
                                 <div v-if="can_create || can_update || can_delete" class="d-flex align-items-start flex-shrink-0 gap-1">
-                                    <button v-if="can_create" class="btn btn-sm btn-outline-secondary" type="button" @click="openSubCategory(category)"><FolderPlus :size="15" /></button>
-                                    <button v-if="can_update" class="btn btn-sm btn-outline-primary" type="button" @click="openCategory(category)"><Pencil :size="15" /></button>
-                                    <button v-if="can_delete" class="btn btn-sm btn-outline-danger" type="button" @click="confirmDelete(t('confirm_hide_category', 'Ẩn hạng mục :name?').replace(':name', category.name), () => router.delete(`/teams/${encodeURIComponent(team.code)}/categories/${category.id}`))"><Trash2 :size="15" /></button>
+                                    <button v-if="can_create" class="btn btn-sm btn-outline-secondary" type="button" :title="t('add_sub_category')" :aria-label="t('add_sub_category')" @click="openSubCategory(category)"><FolderPlus :size="15" /></button>
+                                    <button v-if="can_update" class="btn btn-sm btn-outline-primary" type="button" :title="t('edit')" :aria-label="t('edit')" @click="openCategory(category)"><Pencil :size="15" /></button>
+                                    <button v-if="can_delete" class="btn btn-sm btn-outline-danger" type="button" :title="t('hide')" :aria-label="t('hide')" @click="confirmDelete(t('confirm_hide_category', 'Ẩn hạng mục :name?').replace(':name', category.name), () => router.delete(`/teams/${encodeURIComponent(team.code)}/categories/${category.id}`))"><Trash2 :size="15" /></button>
                                 </div>
                             </div>
                             <div class="d-grid gap-1 mt-2">
                                 <div v-for="sub in category.sub_categories" :key="sub.id" class="d-flex justify-content-between align-items-center rounded border px-2 py-1">
                                     <span>{{ sub.name }}</span>
                                     <span v-if="can_update || can_delete" class="d-inline-flex gap-1">
-                                        <button v-if="can_update" class="btn btn-sm btn-outline-primary" type="button" @click="openSubCategory(category, sub)"><Pencil :size="14" /></button>
-                                        <button v-if="can_delete" class="btn btn-sm btn-outline-danger" type="button" @click="confirmDelete(t('confirm_hide_sub_category', 'Ẩn phân loại :name?').replace(':name', sub.name), () => router.delete(`/teams/${encodeURIComponent(team.code)}/sub-categories/${sub.id}`))"><Trash2 :size="14" /></button>
+                                        <button v-if="can_update" class="btn btn-sm btn-outline-primary" type="button" :title="t('edit')" :aria-label="t('edit')" @click="openSubCategory(category, sub)"><Pencil :size="14" /></button>
+                                        <button v-if="can_delete" class="btn btn-sm btn-outline-danger" type="button" :title="t('hide')" :aria-label="t('hide')" @click="confirmDelete(t('confirm_hide_sub_category', 'Ẩn phân loại :name?').replace(':name', sub.name), () => router.delete(`/teams/${encodeURIComponent(team.code)}/sub-categories/${sub.id}`))"><Trash2 :size="14" /></button>
                                     </span>
                                 </div>
                             </div>

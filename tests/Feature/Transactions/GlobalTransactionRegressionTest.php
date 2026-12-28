@@ -51,14 +51,16 @@ class GlobalTransactionRegressionTest extends TestCase
     {
         $fixture = $this->globalAndProjectFixture();
         $fixture['globalAccount']->update(['currency' => 'VND']);
-        $usd = Account::create([
+        $fixture['globalAccount']->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $fixture['user']->id,
             'finance_scope_id' => $fixture['globalAccount']->finance_scope_id,
             'name' => 'Dollar wallet', 'currency' => 'USD', 'opening_balance' => '0', 'is_active' => true,
         ]);
         $this->transaction($fixture['user'], $usd, $fixture['subCategory'], 'USD income', '10.250');
         $pending = $this->transaction($fixture['user'], $usd, $fixture['subCategory'], 'USD pending', '100.000');
-        $pending->update(['status' => 'pending_confirmation']);
+        $pending->status = 'pending_confirmation';
+        \Tests\Support\LegacyCurrencyFixture::saveTransaction($pending);
         $result = app(TransactionReportQuery::class)->handle($fixture['user'], context: \App\Finance\FinanceContext::organization($fixture['globalAccount']->finance_scope_id));
         $this->assertNull($result['summary']);
         $this->assertSame('200.000', $result['summary_by_currency']['VND']['income_total']);
@@ -329,7 +331,7 @@ class GlobalTransactionRegressionTest extends TestCase
             ->delete("/organizations/default-organization/transactions/{$projectTransaction->id}")
             ->assertNotFound();
 
-        $upcomingProjectTransaction = Transaction::create([
+        $upcomingProjectTransaction = \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $fixture['user']->id,
             'project_id' => $fixture['project']->id,
             'finance_scope_id' => $fixture['project']->finance_scope_id,
@@ -395,14 +397,14 @@ class GlobalTransactionRegressionTest extends TestCase
             ['type' => 'sub_category', 'id' => $subCategory->id],
         ]);
 
-        $globalAccount = Account::create([
+        $globalAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'finance_scope_id' => $organization->id,
             'name' => 'Global Wallet',
             'opening_balance' => '100.000',
             'is_active' => true,
         ]);
-        $projectAccount = Account::create([
+        $projectAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,
@@ -518,7 +520,7 @@ class GlobalTransactionRegressionTest extends TestCase
         string $amount,
         ?Project $project = null,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $user->id,
             'project_id' => $project?->id,
             'finance_scope_id' => $project?->finance_scope_id ?? $account->finance_scope_id,

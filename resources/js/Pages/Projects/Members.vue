@@ -20,6 +20,7 @@ import StatusBadge from '../../Components/Ui/StatusBadge.vue';
 import TableToolbar from '../../Components/Ui/TableToolbar.vue';
 import { useI18nText } from '../../i18n';
 import { builtinRoleLabel } from '../../i18n/builtinRoleLabel';
+import { formatScopeInstant } from '../../composables/scopeDate.js';
 
 const props = defineProps({
     project: { type: Object, required: true },
@@ -198,7 +199,7 @@ useQuickCreate('invite', ['1'], () => { if (projectWritable.value) openCreate();
                                     {{ t('status_' + invitation.status, invitation.status) }}
                                 </StatusBadge>
                             </td>
-                            <td>{{ invitation.expires_at?.slice(0, 10) }}</td>
+                            <td>{{ formatScopeInstant(invitation.expires_at, page.props.activeScope, page.props.app?.language === 'en' ? 'en-US' : 'vi-VN') }}</td>
                             <td class="text-end">
                                 <div v-if="projectWritable && invitation.status === 'pending'" class="d-inline-flex flex-wrap gap-1">
                                     <button type="button" class="btn btn-sm btn-outline-primary" :data-testid="`project-invitation-resend-${invitation.id}`" @click="resendInvitation(invitation)">{{ t('project_invitation_resend_action', 'Gửi lại') }}</button>

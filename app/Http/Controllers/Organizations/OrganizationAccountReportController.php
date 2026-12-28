@@ -7,6 +7,9 @@ use App\Http\Controllers\Controller;
 use App\Models\Account;
 use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
+use App\Models\User;
+use App\Infrastructure\Auth\ScopedPermissionReadLock;
+use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -29,17 +32,29 @@ final class OrganizationAccountReportController extends Controller
     {
         $this->authorizeMember($request, $organization);
         $filters = $this->filters($request);
-        $accounts = $this->rows($request, $organization, $filters);
-        $columns = ['name', 'account_number'];
-        if ($accounts->contains(fn (array $row) => array_key_exists('opening_balance', $row))) array_push($columns, 'opening_balance', 'current_balance');
-        array_push($columns, 'currency', 'visible_movement', 'date_from', 'date_to', 'status');
-        $rows = $accounts->map(fn (array $account): array => array_map(fn (string $column) => [...$account, ...$filters][$column] ?? null, $columns));
-        return response()->streamDownload(function () use ($columns, $rows): void {
-            $output = fopen('php://output', 'wb');
-            if ($output === false) return;
-            fputcsv($output, $columns);
-            foreach ($rows as $row) fputcsv($output, $row);
-            fclose($output);
+        return response()->streamDownload(function () use ($request, $organization, $filters): void {
+            DB::transaction(function () use ($request, $organization, $filters): void {
+                $scope = FinanceScope::query()->lockForUpdate()->findOrFail($organization->id);
+                $actor = User::query()->whereKey($request->user()?->id)->where('status', 'active')->lockForUpdate()->first();
+                $member = $actor && FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->exists();
+                abort_unless($member && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'reports.accounts.view')
+                    && app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'reports.export'), 403);
+                app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $scope->id);
+                abort_if($scope->active_change_id !== null, 409, __('lang.scope_change_in_progress'));
+                $request->setUserResolver(fn () => $actor);
+                $accounts = $this->rows($request, $scope, $filters);
+                $columns = ['name', 'account_number'];
+                if ($accounts->contains(fn (array $row) => array_key_exists('opening_balance', $row))) array_push($columns, 'opening_balance', 'current_balance');
+                array_push($columns, 'currency', 'visible_movement', 'date_from', 'date_to', 'status');
+                $output = fopen('php://output', 'wb');
+                if ($output === false) return;
+                fputcsv($output, $columns);
+                foreach ($accounts as $account) {
+                    fputcsv($output, array_map(fn (string $column) => [...$account, ...$filters][$column] ?? null, $columns));
+                }
+                fclose($output);
+            });
         }, 'finmanage-report-accounts.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
 

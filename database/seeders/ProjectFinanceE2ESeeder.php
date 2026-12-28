@@ -5,6 +5,7 @@ namespace Database\Seeders;
 use App\Models\Account;
 use App\Models\Budget;
 use App\Models\Category;
+use App\Models\FinanceScope;
 use App\Models\Goal;
 use App\Models\Project;
 use App\Models\Role;
@@ -223,21 +224,39 @@ class ProjectFinanceE2ESeeder extends Seeder
 
     private function project(User $owner, string $name, string $code): Project
     {
-        /** @var Project $project */
-        $project = $this->restorable(Project::class, ['code' => $code]);
-        $project->fill([
-            'created_by_user_id' => $owner->id,
-            'name' => $name,
-            'description' => "{$name} deterministic E2E project.",
-            'status' => 'active',
-            'color' => $code === 'FACTORY-A' ? '#2563eb' : '#16a34a',
-            'starts_at' => '2026-07-01',
-            'ends_at' => '2026-12-31',
-            'is_active' => true,
-        ])->save();
-        DB::table('finance_scopes')->where('id', $project->finance_scope_id)->update(['status' => 'active', 'updated_at' => now()]);
+        return DB::transaction(function () use ($owner, $name, $code): Project {
+            /** @var Project $project */
+            $project = $this->restorable(Project::class, ['code' => $code]);
+            if (! $project->exists) {
+                $organization = app(DefaultOrganizationScopeService::class)->getOrCreate();
+                $scope = FinanceScope::create([
+                    'type' => 'project', 'parent_scope_id' => $organization->id,
+                    'owner_user_id' => $owner->id, 'created_by_user_id' => $owner->id,
+                    'name' => $name, 'code' => $code, 'status' => 'active',
+                    'currency_code' => $organization->currency_code,
+                    'business_timezone' => $organization->business_timezone,
+                ]);
+                $project->finance_scope_id = $scope->id;
+            } else {
+                $scope = $project->financeScope()->lockForUpdate()->firstOrFail();
+                if ($scope->type->value !== 'project' || ! $scope->parent || $scope->parent->type->value !== 'organization') {
+                    throw new \LogicException('Existing E2E project has an invalid finance scope.');
+                }
+            }
+            $project->fill([
+                'created_by_user_id' => $owner->id,
+                'name' => $name,
+                'description' => "{$name} deterministic E2E project.",
+                'status' => 'active',
+                'color' => $code === 'FACTORY-A' ? '#2563eb' : '#16a34a',
+                'starts_at' => '2026-07-01',
+                'ends_at' => '2026-12-31',
+                'is_active' => true,
+            ])->save();
+            $scope->update(['name' => $name, 'code' => $code, 'status' => 'active']);
 
-        return $project->refresh();
+            return $project->refresh();
+        });
     }
 
     private function deleteE2EProjectsCreatedByTests(): void

@@ -80,12 +80,7 @@ function register() {
             <div v-else-if="!invitation.can_respond" class="alert alert-info">
                 {{ t('team_invitation_login_required', 'Hãy đăng nhập bằng đúng email được mời để phản hồi.') }}
             </div>
-            <div v-if="invitation.can_respond && invitation.requires_email_verification" class="alert alert-warning">
-                {{ t('invitation_verify_required', 'Hãy xác minh email trước khi phản hồi lời mời.') }}
-                <Link href="/email/verify">{{ t('verify_email_title', 'Xác minh email') }}</Link>
-            </div>
-
-            <div v-if="!invitation.account_mismatch && !invitation.account_unavailable && !invitation.requires_registration && invitation.can_respond && !invitation.requires_email_verification" class="d-flex gap-2">
+            <div v-if="!invitation.account_mismatch && !invitation.account_unavailable && !invitation.requires_registration && invitation.can_respond" class="d-flex gap-2">
                 <button class="btn btn-primary flex-grow-1" type="button" data-testid="team-invitation-accept" @click="accept">
                     {{ t('accept_invitation', 'Chấp nhận') }}
                 </button>

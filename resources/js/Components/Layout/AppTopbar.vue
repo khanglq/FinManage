@@ -91,6 +91,7 @@ function updateLanguage(language) {
                     type="button"
                     data-testid="language-menu"
                     :aria-label="t('language', 'Language')"
+                    :title="t('language', 'Language')"
                 >
                     <span class="language-flag">{{ currentLanguage.short }}</span>
                 </button>
@@ -111,7 +112,7 @@ function updateLanguage(language) {
             </div>
 
             <div class="dropdown">
-                <button class="btn btn-light topbar-user" data-bs-toggle="dropdown" type="button" data-testid="user-menu">
+                <button class="btn btn-light topbar-user" data-bs-toggle="dropdown" type="button" data-testid="user-menu" :title="t('profile', 'Hồ sơ')">
                     <span class="header-profile-user">
                         <UserRound :size="17" />
                     </span>

@@ -17,6 +17,7 @@ use App\Models\TeamFinanceSetting;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -29,7 +30,7 @@ final class TeamContributionSettingService
 
     public function update(FinanceScope $team, User $actor, int $accountId, int $subCategoryId): TeamFinanceSetting
     {
-        return DB::transaction(function () use ($team, $actor, $accountId, $subCategoryId): TeamFinanceSetting {
+        return app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($team, $actor, $accountId, $subCategoryId): TeamFinanceSetting {
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             $this->capabilities->assertSupports($team, ScopeCapability::MemberContribution);
             $guard = app(ImportAuthorizationSnapshotGuard::class);

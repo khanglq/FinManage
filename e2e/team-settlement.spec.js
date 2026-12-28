@@ -8,6 +8,8 @@ if (!laravelLog || !path.isAbsolute(laravelLog)) {
     throw new Error('Set E2E_LARAVEL_LOG to the prepared target application log.');
 }
 
+test.use({ actionTimeout: 15000 });
+
 test.describe.serial('team settlement cycle', () => {
     test.setTimeout(480000);
 
@@ -84,13 +86,13 @@ test.describe.serial('team settlement cycle', () => {
         await expect(page.getByTestId('team-settlement-table').getByText(/^(Đã thanh toán|Paid)$/i)).toBeVisible();
 
         await page.goto(`/teams/${teamId}/reports`);
-        await expect(page.getByTestId('app-shell')).toContainText(/100[.,]000/);
+        await expect(page.getByTestId('app-shell')).toContainText(/100\s+VND/);
         await expect(page.getByTestId('app-shell')).toContainText(transactionName);
         const debt = page.getByTestId('team-report-debt');
         await expect(debt).toBeVisible();
-        await expect(debt.locator('.metric-card').nth(0)).toContainText(/100[.,]000/);
-        await expect(debt.locator('.metric-card').nth(1)).toContainText(/100[.,]000/);
-        await expect(debt.locator('.metric-card').nth(2)).toContainText(/0[.,]000/);
+        await expect(debt.locator('.metric-card').nth(0)).toContainText(/100\s+VND/);
+        await expect(debt.locator('.metric-card').nth(1)).toContainText(/100\s+VND/);
+        await expect(debt.locator('.metric-card').nth(2)).toContainText(/0\s+VND/);
     });
 });
 
@@ -100,6 +102,8 @@ async function createTeam(page, teamName) {
     const form = page.getByTestId('team-form-modal');
     await form.getByTestId('team-name').fill(teamName);
     await form.getByTestId('team-code').fill(`SETTLE-${uniqueSuffix()}`);
+    await form.getByTestId('modal-primary-action').click();
+    await expect(form.getByTestId('scope-creation-review')).toBeVisible();
     const response = waitForAction(page, '/teams', 'POST');
     await form.getByTestId('modal-primary-action').click();
     await response;

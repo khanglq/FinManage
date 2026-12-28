@@ -18,13 +18,14 @@ const props = defineProps({
     report: { type: Object, required: true },
     target_sub_categories: { type: Array, default: () => [] },
     can_override: { type: Boolean, default: false },
+    can_export: { type: Boolean, default: false },
 });
 const { t } = useI18nText();
 const filterForm = useForm({
     date_from: props.report.filters?.date_from || '',
     date_to: props.report.filters?.date_to || '',
     type: props.report.filters?.type || '',
-    currency: props.report.filters?.currency || '',
+    currency: '',
 });
 const overrideForms = ref({});
 const targetOptions = computed(() => props.target_sub_categories.map((item) => ({
@@ -34,6 +35,10 @@ const targetOptions = computed(() => props.target_sub_categories.map((item) => (
 const organizationRoutes = computed(() => props.organization.routes || {
     roll_up_report: '/organizations/default-organization/roll-up-report',
     transaction_category_overrides: '/organizations/default-organization/transaction-category-overrides',
+});
+const exportUrl = computed(() => {
+    const params = new URLSearchParams(Object.entries(props.report.filters || {}).filter(([, value]) => value !== null && value !== ''));
+    return `${organizationRoutes.value.roll_up_report}/export${params.size ? `?${params}` : ''}`;
 });
 
 function applyFilters() {
@@ -72,6 +77,8 @@ function clearOverride(transaction) {
 
 <template>
     <AuthenticatedLayout :title="t('organization_rollup_report', 'Organization roll-up report')" :subtitle="organization.name">
+        <template #actions><a v-if="can_export" :href="exportUrl" class="btn btn-outline-primary">{{ t('export_csv') }}</a></template>
+        <p class="text-muted" data-testid="rollup-scope-notice">{{ t('rollup_authorized_scope_notice', 'Chỉ bao gồm dữ liệu trong phạm vi bạn được phép xem.') }}</p>
         <div v-for="(totals, currency) in report.totals_by_currency" :key="currency" class="row g-3 mb-3" :data-testid="`rollup-summary-${currency}`">
             <div class="col-md-3">
                 <MetricCard :label="t('income', 'Income')" :value="totals.income_total" :currency="currency" tone="success" :icon="ReceiptText" />
@@ -105,11 +112,7 @@ function clearOverride(transaction) {
                         <select id="rollup-type" v-model="filterForm.type" class="form-select" data-testid="rollup-type"><option value="">{{ t('all_types', 'Tất cả loại') }}</option><option value="income">{{ t('income', 'Thu') }}</option><option value="expense">{{ t('expense', 'Chi') }}</option></select>
                     </FormField>
                 </div>
-                <div class="col-md-2">
-                    <FormField id="rollup-currency" :label="t('currency', 'Tiền tệ')" :error="filterForm.errors.currency">
-                        <select id="rollup-currency" v-model="filterForm.currency" class="form-select" data-testid="rollup-currency"><option value="">{{ t('all_currencies', 'Tất cả tiền tệ') }}</option><option value="VND">VND</option><option value="USD">USD</option><option value="UNKNOWN">{{ t('unknown', 'Chưa xác định') }}</option></select>
-                    </FormField>
-                </div>
+                <p v-if="report.filters?.currency" class="alert alert-info mb-0" role="status">{{ t('legacy_currency_filter_active').replace(':currency', report.filters.currency) }}</p>
                 <div class="col-md-2">
                     <button class="btn btn-primary w-100" type="submit" data-testid="rollup-filter-submit">
                         {{ t('apply_filters', 'Apply filters') }}
@@ -132,8 +135,8 @@ function clearOverride(transaction) {
                     <template v-for="row in report.rows" :key="row.key">
                         <tr data-testid="rollup-category-row">
                             <td class="fw-semibold">
-                                {{ row.category }} / {{ row.sub_category }}
                                 <StatusBadge v-if="row.is_unmapped" tone="warning">{{ t('unmapped', 'Unmapped') }}</StatusBadge>
+                                <template v-else>{{ row.category }} / {{ row.sub_category }}</template>
                             </td>
                             <td class="text-end"><MoneyText :amount="row.income_total" :currency="row.currency" /></td>
                             <td class="text-end"><MoneyText :amount="row.expense_total" :currency="row.currency" /></td>
@@ -152,7 +155,7 @@ function clearOverride(transaction) {
                                     </div>
                                     <div class="text-end">
                                         <MoneyText :amount="transaction.amount" :currency="transaction.currency" />
-                                        <StatusBadge tone="info">{{ transaction.resolution }}</StatusBadge>
+                                        <StatusBadge tone="info">{{ t(`rollup_resolution_${transaction.resolution}`) }}</StatusBadge>
                                     </div>
                                     <div v-if="can_override && transaction.resolution !== 'direct'" class="override-control">
                                         <AppSelect

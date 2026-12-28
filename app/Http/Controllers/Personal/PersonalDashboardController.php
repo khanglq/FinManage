@@ -6,6 +6,7 @@ use App\Enums\TransactionType;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Personal\Concerns\ResolvesPersonalFinanceScope;
 use App\Models\Account;
+use App\Models\FinanceScope;
 use App\Models\Transaction;
 use App\Services\Finance\TransactionCurrencyReader;
 use Brick\Math\BigDecimal;
@@ -19,7 +20,11 @@ class PersonalDashboardController extends Controller
 
     public function __invoke(Request $request): Response
     {
-        $scope = $this->personalScope($request);
+        return $this->personalReadSnapshot($request, fn (FinanceScope $scope): Response => $this->dashboard($request, $scope));
+    }
+
+    private function dashboard(Request $request, FinanceScope $scope): Response
+    {
         $accounts = Account::withTrashed()->forFinanceScope($scope)->get();
         $transactions = Transaction::query()->forFinanceScope($scope)->with('account')->get();
         $empty = fn (): array => array_fill_keys(['opening_balance', 'income_total', 'expense_total', 'upcoming_income_total', 'upcoming_expense_total'], BigDecimal::zero());
@@ -56,8 +61,8 @@ class PersonalDashboardController extends Controller
                 $totals[$currency][$field] = $totals[$currency][$field]->plus($transaction->amount);
             }
         }
-        if ($totals === [] && $unknownCurrencyCount === 0 && $unknownAccountCurrencyCount === 0) {
-            $totals[(string) config('finmanage.currency', 'VND')] = $empty();
+        if ($totals === [] && $unknownCurrencyCount === 0 && $unknownAccountCurrencyCount === 0 && $scope->currency_code) {
+            $totals[$scope->currency_code] = $empty();
         }
         ksort($totals);
         $summaries = [];
@@ -84,19 +89,19 @@ class PersonalDashboardController extends Controller
             'recent_transactions' => Transaction::query()
                 ->forFinanceScope($scope)
                 ->with(['account', 'subCategory.category'])
-                ->latest('transaction_date')
+                ->orderByEffectiveDate('desc')->latest('id')
                 ->limit(8)
                 ->get(),
             'calendar_events' => Transaction::query()
                 ->forFinanceScope($scope)
                 ->with(['account:id,name', 'subCategory.category:id,name'])
-                ->orderBy('transaction_date')
-                ->get(['id', 'name', 'transaction_date', 'amount', 'type', 'status', 'account_id', 'sub_category_id', 'currency_snapshot'])
+                ->orderByEffectiveDate()->orderBy('id')
+                ->get(['id', 'name', 'transaction_date', 'due_date', 'amount', 'type', 'status', 'account_id', 'sub_category_id', 'currency_snapshot'])
                 ->map(fn (Transaction $transaction): array => [
                     'id' => $transaction->id,
                     'title' => $transaction->name,
                     'name' => $transaction->name,
-                    'start' => $transaction->transaction_date?->toDateString(),
+                    'start' => $transaction->effectiveDate()?->toDateString(),
                     'amount' => $transaction->amount,
                     'type' => $transaction->type,
                     'status' => $transaction->status,

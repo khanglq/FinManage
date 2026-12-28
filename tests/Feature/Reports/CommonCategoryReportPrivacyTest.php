@@ -89,6 +89,43 @@ class CommonCategoryReportPrivacyTest extends TestCase
         $this->assertSame(0, $report['totals']['transactions_count']);
     }
 
+    public function test_category_export_rechecks_project_membership_when_streaming(): void
+    {
+        [$user, $project, $orgRole] = $this->fixture();
+        $orgRole->givePermissionTo('reports.export');
+        $response = $this->actingAs($user)
+            ->get('/organizations/default-organization/reports/export/categories?scope=project_only')
+            ->assertOk();
+
+        FinanceScopeMember::query()->where('finance_scope_id', $project->finance_scope_id)
+            ->where('user_id', $user->id)->update(['status' => 'inactive']);
+
+        $this->assertStringNotContainsString('100.000', $response->streamedContent());
+    }
+
+    public function test_category_export_rejects_inactive_user_when_streaming(): void
+    {
+        [$user, , $orgRole] = $this->fixture();
+        $orgRole->givePermissionTo('reports.export');
+        $response = $this->actingAs($user)
+            ->get('/organizations/default-organization/reports/export/categories?scope=project_only')
+            ->assertOk();
+
+        $user->update(['status' => 'inactive']);
+
+        $bufferLevel = ob_get_level();
+        try {
+            $response->streamedContent();
+            $this->fail('An inactive user must not receive the export.');
+        } catch (\Illuminate\Routing\Exceptions\StreamedResponseException $exception) {
+            $this->assertInstanceOf(\Symfony\Component\HttpKernel\Exception\HttpException::class, $exception->getInnerException());
+        } finally {
+            while (ob_get_level() > $bufferLevel) {
+                ob_end_clean();
+            }
+        }
+    }
+
     public function test_other_organization_project_is_not_in_default_organization_report(): void
     {
         [$user, $project, , $projectRole] = $this->fixture();

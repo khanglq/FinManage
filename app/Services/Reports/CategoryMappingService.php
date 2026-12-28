@@ -6,9 +6,9 @@ use App\Models\FinanceCategoryMapping;
 use App\Models\FinanceScope;
 use App\Models\SubCategory;
 use App\Models\User;
+use App\Services\Scopes\ScopeWriteFence;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 final class CategoryMappingService
@@ -30,13 +30,19 @@ final class CategoryMappingService
         array $options = [],
     ): FinanceCategoryMapping {
         $this->revisions->validateReason($options['reason'] ?? null);
-        return DB::transaction(function () use ($source, $targetScope, $target, $actor, $options): FinanceCategoryMapping {
+        $sourceScopeId = (int) $source->finance_scope_id;
+        return app(ScopeWriteFence::class)->run([(int) $targetScope->id, $sourceScopeId], function () use ($source, $targetScope, $target, $actor, $options, $sourceScopeId): FinanceCategoryMapping {
             $this->scopeLock->acquire($targetScope);
+            if (array_key_exists('scope_settings_version', $options)) {
+                app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $targetScope->id, $options['scope_settings_version']);
+            }
+            $source = SubCategory::withTrashed()->lockForUpdate()->findOrFail($source->id);
+            $this->assertSourceScopeUnchanged($source, $sourceScopeId);
             $dates = $this->validatedEffectiveDates($options);
             $this->validateMapping($source, $targetScope, $target);
             $this->assertNoOverlappingDefault($source, $targetScope, $dates);
 
-            $mapping = FinanceCategoryMapping::query()->create([
+            $mapping = new FinanceCategoryMapping([
                 'source_sub_category_id' => $source->id,
                 'target_scope_id' => $targetScope->id,
                 'target_sub_category_id' => $target->id,
@@ -47,6 +53,7 @@ final class CategoryMappingService
                 'effective_to' => $dates['effective_to'],
                 'created_by_user_id' => $actor->id,
             ]);
+            $mapping->chooseDateResolutions($options['date_resolutions'] ?? [])->save();
             $this->revisions->record((int) $targetScope->id, 'mapping', (int) $mapping->id, 'created', $actor,
                 null, $mapping->getAttributes(), $options['reason'] ?? null);
             return $mapping;
@@ -63,22 +70,31 @@ final class CategoryMappingService
         array $options = [],
     ): FinanceCategoryMapping {
         $this->revisions->validateReason($options['reason'] ?? null);
-        return DB::transaction(function () use ($mapping, $target, $actor, $options): FinanceCategoryMapping {
+        $sourceScopeId = $this->sourceScopeId($mapping);
+        $targetScopeId = (int) $mapping->target_scope_id;
+        return app(ScopeWriteFence::class)->run([$targetScopeId, $sourceScopeId], function () use ($mapping, $target, $actor, $options, $sourceScopeId, $targetScopeId): FinanceCategoryMapping {
             $scope = FinanceScope::query()->findOrFail($mapping->target_scope_id);
             $this->scopeLock->acquire($scope);
+            if (array_key_exists('scope_settings_version', $options)) {
+                app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $options['scope_settings_version']);
+            }
             $mapping = FinanceCategoryMapping::query()->lockForUpdate()->findOrFail($mapping->id);
+            if ((int) $mapping->target_scope_id !== $targetScopeId) {
+                throw ValidationException::withMessages(['mapping' => __('lang.transaction_scope_transfer_unavailable')]);
+            }
             $mapping->load('sourceSubCategory', 'targetScope');
+            $this->assertSourceScopeUnchanged($mapping->sourceSubCategory, $sourceScopeId);
             $dates = $this->validatedEffectiveDates($options);
             $this->validateMapping($mapping->sourceSubCategory, $mapping->targetScope, $target);
             $this->assertNoOverlappingDefault($mapping->sourceSubCategory, $mapping->targetScope, $dates, $mapping);
 
             $before = $mapping->getAttributes();
-            $mapping->update([
+            $mapping->fill([
                 'target_sub_category_id' => $target->id,
                 'effective_from' => $dates['effective_from'],
                 'effective_to' => $dates['effective_to'],
                 'created_by_user_id' => $actor->id,
-            ]);
+            ])->chooseDateResolutions($options['date_resolutions'] ?? [])->save();
 
             $mapping->refresh();
             $this->revisions->record((int) $scope->id, 'mapping', (int) $mapping->id, 'updated', $actor,
@@ -90,14 +106,32 @@ final class CategoryMappingService
     public function deleteMapping(FinanceCategoryMapping $mapping, User $actor, ?string $reason = null): void
     {
         $this->revisions->validateReason($reason);
-        DB::transaction(function () use ($mapping, $actor, $reason): void {
+        $sourceScopeId = $this->sourceScopeId($mapping);
+        $targetScopeId = (int) $mapping->target_scope_id;
+        app(ScopeWriteFence::class)->run([$targetScopeId, $sourceScopeId], function () use ($mapping, $actor, $reason, $sourceScopeId, $targetScopeId): void {
             $scope = FinanceScope::query()->findOrFail($mapping->target_scope_id);
             $this->scopeLock->acquire($scope);
             $mapping = FinanceCategoryMapping::query()->lockForUpdate()->findOrFail($mapping->id);
+            if ((int) $mapping->target_scope_id !== $targetScopeId) {
+                throw ValidationException::withMessages(['mapping' => __('lang.transaction_scope_transfer_unavailable')]);
+            }
+            $this->assertSourceScopeUnchanged($mapping->sourceSubCategory()->firstOrFail(), $sourceScopeId);
             $this->revisions->record((int) $scope->id, 'mapping', (int) $mapping->id, 'deleted', $actor,
                 $mapping->getAttributes(), null, $reason);
             $mapping->delete();
         });
+    }
+
+    private function sourceScopeId(FinanceCategoryMapping $mapping): int
+    {
+        return (int) $mapping->sourceSubCategory()->firstOrFail()->finance_scope_id;
+    }
+
+    private function assertSourceScopeUnchanged(SubCategory $source, int $expectedScopeId): void
+    {
+        if ((int) $source->finance_scope_id !== $expectedScopeId) {
+            throw ValidationException::withMessages(['mapping' => __('lang.transaction_scope_transfer_unavailable')]);
+        }
     }
 
     private function validateMapping(

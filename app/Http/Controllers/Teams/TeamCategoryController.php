@@ -55,10 +55,10 @@ class TeamCategoryController extends Controller
                 ->orderBy('sort_order')
                 ->orderBy('name')
                 ->get(),
-            'can_manage' => $request->user()->can('categories.create'),
-            'can_create' => $request->user()->can('categories.create'),
-            'can_update' => $request->user()->can('categories.update'),
-            'can_delete' => $request->user()->can('categories.delete'),
+            'can_manage' => $team->status === 'active' && $request->user()->can('categories.create'),
+            'can_create' => $team->status === 'active' && $request->user()->can('categories.create'),
+            'can_update' => $team->status === 'active' && $request->user()->can('categories.update'),
+            'can_delete' => $team->status === 'active' && $request->user()->can('categories.delete'),
         ]);
     }
 

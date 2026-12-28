@@ -78,16 +78,16 @@ class TransactionReportQuery
         }
         $query = Transaction::query()
             ->with(['account:id,name,currency', 'subCategory.category'])
-            ->latest('transaction_date')->latest('id');
+            ->orderByEffectiveDate('desc')->latest('id');
         $scope = $historical ? $this->categoryScopeService->includingArchived() : $this->categoryScopeService;
         $scope->applyToTransactions($query, $user, $context);
 
         if (! empty($filters['date_from'])) {
-            $query->whereDate('transaction_date', '>=', $filters['date_from']);
+            $query->whereEffectiveDate('>=', $filters['date_from']);
         }
 
         if (! empty($filters['date_to'])) {
-            $query->whereDate('transaction_date', '<=', $filters['date_to']);
+            $query->whereEffectiveDate('<=', $filters['date_to']);
         }
 
         if (! empty($filters['type'])) {

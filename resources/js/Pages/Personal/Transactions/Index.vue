@@ -1,4 +1,6 @@
 <script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday } from '../../../composables/scopeDate.js';
 import AppFileInput from "../../../Components/Form/AppFileInput.vue";
 import { useQuickCreate } from '../../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
@@ -18,6 +20,7 @@ import MetricCard from '../../../Components/Ui/MetricCard.vue';
 import StatusBadge from '../../../Components/Ui/StatusBadge.vue';
 import { useI18nText } from '../../../i18n';
 
+const scopePage = useScopePage();
 const props = defineProps({
     items: Object,
     summary: Object,
@@ -43,26 +46,90 @@ const form = useForm({
     sub_category_id: '',
     name: '',
     amount: '',
-    transaction_date: new Date().toISOString().slice(0, 10),
+    transaction_date: scopeBusinessToday(scopePage.props.activeScope),
     due_date: '',
     reference: '',
     description: '',
     receipt: null,
+    date_resolutions: {},
+    scope_settings_version: Number(scopePage.props.activeScope?.settingsVersion ?? 0),
 });
+const dateChoices = ref({ transaction_date: { time: '00:00', candidates: [], message: '', loading: false },
+    due_date: { time: '00:00', candidates: [], message: '', loading: false } });
+
+function resetDateChoice(field) {
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    dateChoices.value[field] = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(form.scope_settings_version) });
+        const response = await fetch(`/personal/finance/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (dateChoices.value[field] !== state || form[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) {
+            state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        } else if (!result.date_exists) {
+            state.message = t('scope_date_choice_skipped_date');
+        } else if (result.midnight_candidates.length === 1) {
+            state.message = t('scope_date_choice_not_needed');
+        } else if (!result.candidates.length) {
+            state.message = t('scope_date_choice_no_time');
+        } else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch {
+        state.message = t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(field, offset) {
+    const state = dateChoices.value[field];
+    if (offset === '') return;
+    form.date_resolutions = { ...form.date_resolutions,
+        [field]: { time: `${state.time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const filterForm = useForm({
     search: props.filters.search || '',
     type: props.filters.type || '',
     account_id: props.filters.account_id ? String(props.filters.account_id) : '',
     sub_category_id: props.filters.sub_category_id ? String(props.filters.sub_category_id) : '',
+    date_from: props.filters.date_from || '',
+    date_to: props.filters.date_to || '',
+    report_view: props.filters.report_view || '',
+    report_currency: props.filters.report_currency || '',
+    report_direction: props.filters.report_direction || '',
+    report_uncategorized: props.filters.report_uncategorized || '',
 });
 
 const typeLabels = computed(() => ({
     income: t('income', 'Thu'),
     expense: t('expense', 'Chi'),
-    upcoming_income: t('upcoming_income', 'Thu sắp tới'),
-    upcoming_expense: t('upcoming_expense', 'Chi sắp tới'),
+    upcoming_income: t('upcoming_income', 'Thu dự kiến'),
+    upcoming_expense: t('upcoming_expense', 'Chi dự kiến'),
 }));
 const typeOptions = computed(() => props.typeOptions.map((type) => ({ value: type, label: typeLabels.value[type] || type })));
+const isPlanned = computed(() => form.type.startsWith('upcoming_'));
 const accountOptions = computed(() => {
     const accounts = props.accounts.map((account) => ({ value: String(account.id), label: account.name }));
     if (archivedAccount.value && !accounts.some((account) => account.value === String(archivedAccount.value.id))) {
@@ -90,8 +157,11 @@ function resetForm() {
     archivedAccount.value = null;
     archivedSubCategory.value = null;
     form.reset();
+    resetDateChoice('transaction_date');
+    resetDateChoice('due_date');
     form.type = 'expense';
-    form.transaction_date = new Date().toISOString().slice(0, 10);
+    form.transaction_date = scopeBusinessToday(scopePage.props.activeScope);
+    form.scope_settings_version = Number(scopePage.props.activeScope?.settingsVersion ?? 0);
     form.receipt = null;
     form.clearErrors();
 }
@@ -103,6 +173,7 @@ function openCreate() {
 
 function edit(item) {
     editingId.value = item.id;
+    form.scope_settings_version = Number(scopePage.props.activeScope?.settingsVersion ?? 0);
     archivedAccount.value = item.account || null;
     archivedSubCategory.value = item.sub_category || null;
     form.type = item.type;
@@ -126,9 +197,11 @@ function closeModal() {
 function submit() {
     const url = editingId.value ? `/personal/finance/transactions/${editingId.value}` : '/personal/finance/transactions';
 
-    form.transform(data => editingId.value ? { ...data, _method: 'put' } : {
-        ...data,
-        expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency,
+    form.transform(data => {
+        const planned = data.type.startsWith('upcoming_');
+        const resolutions = Object.fromEntries(Object.entries(data.date_resolutions).filter(([key]) => key === (planned ? 'due_date' : 'transaction_date')));
+        return { ...data, transaction_date: planned ? null : data.transaction_date, date_resolutions: resolutions,
+            ...(editingId.value ? { _method: 'put' } : { expected_account_currency: props.accounts.find(account => String(account.id) === String(data.account_id))?.currency }) };
     })
         .post(url, {
             forceFormData: true,
@@ -180,6 +253,16 @@ useQuickCreate('create', ['income', 'expense', 'upcoming_income', 'upcoming_expe
             </button>
         </template>
 
+        <div v-if="filters.report_view === '1'" class="alert alert-info" role="status" data-testid="report-drilldown-context">
+            <div class="mb-1">{{ t('report_drilldown_context', 'Đang xem các giao dịch cấu thành báo cáo.') }}</div>
+            <div class="mb-1">
+                <span v-if="filters.date_from || filters.date_to">{{ filters.date_from || '…' }} – {{ filters.date_to || '…' }} · </span>
+                <span v-if="filters.report_direction">{{ t('report_drilldown_direction', 'Loại báo cáo: :type, bao gồm khoản dự kiến.').replace(':type', t(filters.report_direction)) }} · </span>
+                <span v-if="filters.sub_category_id || filters.report_uncategorized">{{ t('report_drilldown_category', 'Đang áp dụng phân loại từ báo cáo.') }} · </span>
+                <span>{{ t('currency', 'Tiền tệ') }}: {{ filters.report_currency }}.</span>
+            </div>
+            <a href="/personal/finance/transactions">{{ t('report_drilldown_all', 'Xem tất cả giao dịch') }}</a>
+        </div>
         <div v-if="unknown_currency_count" class="alert alert-warning" role="status">{{ t('rollup_unknown_currency') }} ({{ unknown_currency_count }})</div>
         <div v-for="(totals, currency) in summary_by_currency" :key="currency" class="row g-3 mb-3" :data-testid="`personal-transaction-summary-${currency}`">
             <div class="col-md-4">
@@ -224,7 +307,7 @@ useQuickCreate('create', ['income', 'expense', 'upcoming_income', 'upcoming_expe
                     </thead>
                     <tbody>
                         <tr v-for="item in items.data" :key="item.id">
-                            <td>{{ dateValue(item.transaction_date) }}</td>
+                            <td>{{ dateValue(item.type?.startsWith('upcoming_') ? item.due_date : item.transaction_date) }}</td>
                             <td>{{ item.name }} <StatusBadge v-if="item.is_voided" tone="neutral">{{ t('status_voided', 'Đã hủy') }}</StatusBadge></td>
                             <td>{{ item.account?.name }}</td>
                             <td>{{ item.sub_category?.category?.name }} / {{ item.sub_category?.name }}</td>
@@ -253,6 +336,7 @@ useQuickCreate('create', ['income', 'expense', 'upcoming_income', 'upcoming_expe
         </ContentCard>
 
         <FormModalShell :show="showFormModal" :title="editingId ? t('edit_transaction', 'Sửa giao dịch') : t('add_transaction', 'Thêm giao dịch')" :guard-form="form" :processing="form.processing" :submit-text="t('save_transaction', 'Lưu giao dịch')" testid="personal-transaction-form-modal" @close="closeModal" @submit="submit">
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <div class="row g-3">
                 <div class="col-md-6">
                     <FormField id="personal-transaction-type" :label="t('transaction_type', 'Loại giao dịch')" :error="form.errors.type" required>
@@ -273,18 +357,18 @@ useQuickCreate('create', ['income', 'expense', 'upcoming_income', 'upcoming_expe
             </FormField>
             <div class="row g-3">
                 <div class="col-md-4">
-                    <FormField id="personal-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required>
+                    <FormField id="personal-transaction-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" :help="t('money_input_explanation')" required>
                         <input id="personal-transaction-amount" v-model="form.amount" class="form-control" type="number" step="0.001" data-testid="personal-transaction-amount">
                     </FormField>
                 </div>
-                <div class="col-md-4">
+                <div v-if="!isPlanned" class="col-md-4">
                     <FormField id="personal-transaction-date" :label="t('transaction_date', 'Ngày giao dịch')" :error="form.errors.transaction_date" required>
-                        <input id="personal-transaction-date" v-model="form.transaction_date" class="form-control" type="date">
+                        <input id="personal-transaction-date" v-model="form.transaction_date" class="form-control" type="date" @input="resetDateChoice('transaction_date')">
                     </FormField>
                 </div>
-                <div class="col-md-4">
-                    <FormField id="personal-transaction-due-date" :label="t('due_date', 'Ngày đến hạn')" :error="form.errors.due_date">
-                        <input id="personal-transaction-due-date" v-model="form.due_date" class="form-control" type="date">
+                <div v-else class="col-md-4">
+                    <FormField id="personal-transaction-due-date" :label="t('planned_transaction_date')" :error="form.errors.due_date" required>
+                        <input id="personal-transaction-due-date" v-model="form.due_date" class="form-control" type="date" @input="resetDateChoice('due_date')">
                     </FormField>
                 </div>
             </div>

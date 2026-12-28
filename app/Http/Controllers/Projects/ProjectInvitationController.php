@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Projects;
 
 use App\Http\Controllers\Controller;
 use App\Models\FinanceScopeInvitation;
-use App\Models\FinanceScope;
 use App\Models\Project;
 use App\Models\User;
 use App\Services\Invitations\InvitationPermissionPreview;
@@ -12,6 +11,7 @@ use App\Services\Invitations\InvitationManagementVersion;
 use App\Services\Projects\ProjectInvitationService;
 use App\Services\Projects\ProjectAccessService;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Projects\ProjectScopeWriteLock;
 use App\Services\Scopes\IdentityTransactionPolicy;
 use App\Services\Scopes\PersonalFinanceScopeService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -61,10 +61,10 @@ class ProjectInvitationController extends Controller
                 'scope_available' => app(ProjectMemberAccessGuard::class)->invitationAvailable($project, $invitation->financeScope),
                 'account_unavailable' => (bool) $accountUnavailable,
                 'account_mismatch' => $request->user() && Str::lower(trim($request->user()->email)) !== Str::lower(trim($invitation->email)),
-                'requires_email_verification' => $request->user() && ! $request->user()->email_verified_at,
+                'requires_email_verification' => false,
                 'requires_registration' => ! $account,
                 'can_respond' => $request->user()
-                    && Str::lower($request->user()->email) === Str::lower($invitation->email),
+                    && Str::lower(trim($request->user()->email)) === Str::lower(trim($invitation->email)),
             ],
         ]);
     }
@@ -97,8 +97,8 @@ class ProjectInvitationController extends Controller
 
         try {
             $member = DB::transaction(function () use ($data, $token, $invitation): User {
-                $project = Project::query()->where('finance_scope_id', $invitation->finance_scope_id)->lockForUpdate()->firstOrFail();
-                $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+                $project = Project::query()->where('finance_scope_id', $invitation->finance_scope_id)->firstOrFail();
+                [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project);
                 app(ProjectMemberAccessGuard::class)->assertInvitationAvailable($project, $scope);
                 $locked = FinanceScopeInvitation::query()->lockForUpdate()->findOrFail($invitation->id);
                 if ($locked->status !== 'pending' || ! Hash::check($token, $locked->token_hash) || $locked->expires_at->lessThanOrEqualTo(now())) {

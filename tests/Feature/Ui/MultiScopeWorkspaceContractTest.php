@@ -16,6 +16,26 @@ class MultiScopeWorkspaceContractTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_mapping_http_form_uses_organization_version_when_saving_dates(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Mapping Org', 'code' => 'mapping-org']);
+        $project = \Tests\Support\ProjectFixture::create(['created_by_user_id' => $owner->id, 'name' => 'Mapping Project', 'code' => 'mapping-project']);
+        $project->financeScope()->update(['parent_scope_id' => $org->id]);
+        $sourceCategory = \App\Models\Category::create(['project_id' => $project->id, 'finance_scope_id' => $project->finance_scope_id, 'name' => 'Source', 'type' => 'expense', 'is_active' => true]);
+        $source = \App\Models\SubCategory::create(['project_id' => $project->id, 'finance_scope_id' => $project->finance_scope_id, 'category_id' => $sourceCategory->id, 'name' => 'Source leaf', 'is_active' => true]);
+        $targetCategory = \App\Models\Category::create(['finance_scope_id' => $org->id, 'name' => 'Target', 'type' => 'expense', 'is_active' => true]);
+        $target = \App\Models\SubCategory::create(['finance_scope_id' => $org->id, 'category_id' => $targetCategory->id, 'name' => 'Target leaf', 'is_active' => true]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $org->id)->update(['settings_version' => 1]);
+        $url = "/organizations/{$org->code}/category-mappings";
+        $this->actingAs($owner)->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('organization.settings_version', 1));
+        $this->postJson($url, ['source_sub_category_id' => $source->id, 'target_sub_category_id' => $target->id,
+            'effective_from' => '2026-12-01', 'scope_settings_version' => 0])
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->assertDatabaseCount('finance_category_mappings', 0);
+    }
+
     public function test_team_split_entry_opens_transactions_and_rejects_nonmembers(): void
     {
         $this->seed(PermissionSeeder::class);

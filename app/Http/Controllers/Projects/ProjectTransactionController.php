@@ -9,11 +9,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Projects\StoreProjectTransactionRequest;
 use App\Http\Requests\Projects\UpdateProjectTransactionRequest;
 use App\Infrastructure\Auth\ScopedPermissionReadLock;
+use App\Infrastructure\Auth\CategoryScopeSnapshotLock;
 use App\Models\Account;
 use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
 use App\Models\Project;
+use App\Models\RoleCategoryPermission;
 use App\Models\Transaction;
+use App\Models\User;
 use App\Modules\Cashbook\Application\RecordTransaction;
 use App\Queries\ProjectTransactionQuery;
 use App\Services\Auth\CategoryScopeService;
@@ -23,6 +26,7 @@ use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Import\ImportBatchFeature;
 use App\Services\Projects\ProjectAccessService;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Projects\ProjectScopeWriteLock;
 use App\Services\TransactionReceiptService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\RedirectResponse;
@@ -36,6 +40,37 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class ProjectTransactionController extends Controller
 {
     public function __construct(private readonly CategoryScopeService $categoryScopeService) {}
+
+    public function dateResolution(Request $request, Project $project): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'],
+            'time' => ['required', 'date_format:H:i:s'], 'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        $this->authorizeActiveProjectMember($request, $project);
+        return DB::transaction(function () use ($request, $project, $data) {
+            [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project, countWrite: false);
+            app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
+            app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $scope->id, 'transaction');
+            $active = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                ->where('user_id', $request->user()->id)->where('status', 'active')->exists();
+            abort_unless($active && app(ProjectAccessService::class)->canAccess($request->user(), $project)
+                && app(PermissionProvider::class)->canInScope($request->user(), $scope, 'transactions.view')
+                && app(ScopedPermissionReadLock::class)->allows($request->user(), $scope, 'transactions.view'), 403);
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $data['scope_settings_version']);
+            try {
+                $zone = (string) $scope->business_timezone;
+                $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                }
+                return response()->json(['timezone' => $zone,
+                    'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                    'midnight_candidates' => $midnights,
+                    'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+            } catch (\InvalidArgumentException) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+            }
+        }, 3);
+    }
 
     public function index(Request $request, Project $project, ProjectTransactionQuery $query): Response
     {
@@ -78,7 +113,8 @@ class ProjectTransactionController extends Controller
 
     public function store(StoreProjectTransactionRequest $request, Project $project): RedirectResponse
     {
-        app(RecordTransaction::class)->handleProject($request->user(), $project, $request->validated());
+        app(RecordTransaction::class)->handleProject($request->user(), $project, $request->validated(), null,
+            $request->input('scope_settings_version'), true);
 
         return back()->with('success', __('lang.transaction_created'));
     }
@@ -92,7 +128,8 @@ class ProjectTransactionController extends Controller
 
         app(OperationLegGuard::class)->assertOrdinaryTransaction($transaction);
 
-        app(RecordTransaction::class)->handleProject($request->user(), $project, $request->validated(), $transaction);
+        app(RecordTransaction::class)->handleProject($request->user(), $project, $request->validated(), $transaction,
+            $request->input('scope_settings_version'), true);
 
         return back()->with('success', __('lang.transaction_updated'));
     }
@@ -108,10 +145,13 @@ class ProjectTransactionController extends Controller
     {
         $this->authorizeProjectTransaction($request, $project, $transaction);
         $data = $request->validate(['account_id' => ['sometimes', 'required', 'integer', 'min:1'],
-            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d', 'before_or_equal:today']]);
+            'payment_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
+            'date_resolutions' => ['sometimes', 'array:payment_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
         DB::transaction(function () use ($request, $project, $transaction, $data): void {
-            $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+            [$project, $scope] = app(ProjectScopeWriteLock::class)->acquire($project);
             app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
             $guard = app(ImportAuthorizationSnapshotGuard::class);
             $grants = $guard->lockAndVerify($request->user(), (int) $scope->id, 'transaction');
@@ -129,7 +169,8 @@ class ProjectTransactionController extends Controller
             $guard->lockMasters([$accountId], $leaves, $grants);
             $this->authorizeProjectTransaction($request, $project, $transaction);
             $accounts = Account::query()->where('project_id', $project->id)->where('finance_scope_id', $scope->id);
-            app(SettleScheduledTransaction::class)->handle($transaction, $accounts, $data['account_id'] ?? null, $data['payment_date'] ?? null);
+            app(SettleScheduledTransaction::class)->handle($transaction, $accounts, $data['account_id'] ?? null, $data['payment_date'] ?? null,
+                $request->input('scope_settings_version'), true, $data['date_resolutions'] ?? []);
         });
 
         return back()->with('success', __('lang.transaction_paid'));
@@ -158,56 +199,84 @@ class ProjectTransactionController extends Controller
             });
         }
 
-        return response()->streamDownload(function () use ($query): void {
-            $output = fopen('php://output', 'wb');
-
-            if ($output === false) {
-                return;
-            }
-
-            fputcsv($output, [
-                'project_code',
-                'project_name',
-                'transaction_date',
-                'name',
-                'account',
-                'project_category',
-                'project_sub_category',
-                'type',
-                'amount',
-                'due_date',
-                'reference',
-                'description',
-                'id',
-                'currency',
-                'status',
-                'is_voided',
-            ]);
-
-            $query->chunkById(500, function ($transactions) use ($output): void {
-                foreach ($transactions as $transaction) {
-                    fputcsv($output, [
-                        $transaction->project?->code,
-                        $transaction->project?->name,
-                        $transaction->transaction_date?->toDateString(),
-                        $transaction->name,
-                        $transaction->account?->name,
-                        $transaction->subCategory?->category?->name,
-                        $transaction->subCategory?->name,
-                        $transaction->type,
-                        $transaction->amount,
-                        $transaction->due_date?->toDateString(),
-                        $transaction->reference,
-                        $transaction->description,
-                        $transaction->id,
-                        app(TransactionCurrencyReader::class)->historical($transaction),
-                        $transaction->status,
-                        $transaction->trashed() ? '1' : '0',
-                    ]);
+        return response()->streamDownload(function () use ($query, $request, $project): void {
+            $actor = $request->user()->fresh();
+            $currentProject = $project->fresh();
+            abort_unless($actor && $actor->status === 'active' && $currentProject && $currentProject->financeScope, 403);
+            DB::transaction(function () use ($query, $actor, $currentProject): void {
+                $scopeId = (int) $currentProject->finance_scope_id;
+                $parentId = (int) $currentProject->financeScope->parent_scope_id;
+                abort_unless($scopeId > 0 && $parentId > 0, 404);
+                $ids = array_values(array_unique([$scopeId, $parentId]));
+                sort($ids, SORT_NUMERIC);
+                foreach ($ids as $id) {
+                    FinanceScope::query()->lockForUpdate()->findOrFail($id);
                 }
-            });
+                $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scopeId);
+                abort_unless((int) $scope->parent_scope_id === $parentId, 409);
+                abort_unless(User::query()->whereKey($actor->id)->where('status', 'active')->lockForUpdate()->first(), 403);
+                abort_unless(FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->first(), 404);
+                abort_unless(app(ScopedPermissionReadLock::class)->allows($actor, $scope, 'transactions.export'), 403);
+                abort_if($scope->active_change_id !== null, 409, __('lang.scope_change_in_progress'));
+                $roleIds = DB::table('model_has_roles')->where('model_type', $actor->getMorphClass())
+                    ->where('model_id', $actor->id)->where('finance_scope_id', $scope->id)
+                    ->orderBy('role_id')->lockForUpdate()->pluck('role_id');
+                RoleCategoryPermission::query()->whereIn('role_id', $roleIds)->orderBy('id')->lockForUpdate()->get(['id']);
+                abort_unless(app(CategoryScopeSnapshotLock::class)->matches((int) $scope->id), 409);
+                $this->categoryScopeService->includingArchived()->applyToTransactions(
+                    $query, $actor, FinanceContext::project($currentProject),
+                );
+                $output = fopen('php://output', 'wb');
 
-            fclose($output);
+                if ($output === false) {
+                    return;
+                }
+
+                fputcsv($output, [
+                    'project_code',
+                    'project_name',
+                    'transaction_date',
+                    'name',
+                    'account',
+                    'project_category',
+                    'project_sub_category',
+                    'type',
+                    'amount',
+                    'due_date',
+                    'reference',
+                    'description',
+                    'id',
+                    'currency',
+                    'status',
+                    'is_voided',
+                ]);
+
+                $query->chunkById(500, function ($transactions) use ($output): void {
+                    foreach ($transactions as $transaction) {
+                        fputcsv($output, [
+                            $transaction->project?->code,
+                            $transaction->project?->name,
+                            $transaction->transaction_date?->toDateString(),
+                            $transaction->name,
+                            $transaction->account?->name,
+                            $transaction->subCategory?->category?->name,
+                            $transaction->subCategory?->name,
+                            $transaction->type,
+                            $transaction->amount,
+                            $transaction->due_date?->toDateString(),
+                            $transaction->reference,
+                            $transaction->description,
+                            $transaction->id,
+                            app(TransactionCurrencyReader::class)->historical($transaction),
+                            $transaction->status,
+                            $transaction->trashed() ? '1' : '0',
+                        ]);
+                    }
+                });
+
+                fclose($output);
+            });
         }, 'finmanage-project-'.$project->code.'-transactions.csv', [
             'Content-Type' => 'text/csv; charset=UTF-8',
         ]);
@@ -215,7 +284,9 @@ class ProjectTransactionController extends Controller
 
     public function importTemplate(Project $project): StreamedResponse
     {
-        return response()->streamDownload(function (): void {
+        try { $date = app(\App\Services\Scopes\BusinessClock::class)->today($project->financeScope->business_timezone); }
+        catch (\InvalidArgumentException) { abort(409, __('lang.business_timezone_unknown')); }
+        return response()->streamDownload(function () use ($date): void {
             $output = fopen('php://output', 'wb');
 
             if ($output === false) {
@@ -239,7 +310,7 @@ class ProjectTransactionController extends Controller
                 'expense',
                 'Sample project expense',
                 '100000.000',
-                now()->toDateString(),
+                $date,
                 '',
                 'PROJECT-SAMPLE-001',
                 'Template row',

@@ -400,6 +400,7 @@ class PhaseOneParityTest extends TestCase
         Setting::create(['key' => 'application', 'value' => ['company' => 'Old Company', 'currency' => 'USD']]);
 
         $this->actingAs($admin)->patch('/settings/application', [
+            'catalog_version' => 1,
             'company' => 'New Company',
             'currency' => 'VND',
             'date_format' => 'Y-m-d',
@@ -452,6 +453,7 @@ class PhaseOneParityTest extends TestCase
         $this->authorizeAsAdmin($admin);
 
         $this->actingAs($admin)->patch('/settings/application', [
+            'catalog_version' => 1,
             'company' => 'CVN Finance',
             'currency' => 'VND',
             'date_format' => 'd/m/Y',

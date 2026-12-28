@@ -32,6 +32,11 @@ class UpdateProjectRequest extends FormRequest
             'color' => ['nullable', 'string', 'max:32'],
             'starts_at' => ['nullable', 'date'],
             'ends_at' => ['nullable', 'date', 'after_or_equal:starts_at'],
+            'date_resolutions' => ['sometimes', 'array:starts_at,ends_at'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
+            'scope_settings_version' => ['nullable', 'integer', 'min:0'],
         ];
     }
 }

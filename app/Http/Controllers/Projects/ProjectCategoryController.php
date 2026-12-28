@@ -21,6 +21,7 @@ use App\Services\Auth\CategoryScopeService;
 use App\Services\Categories\CategoryTreeService;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
 use App\Services\Projects\ProjectMemberAccessGuard;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -162,14 +163,21 @@ class ProjectCategoryController extends Controller
 
     private function lockAccess(Request $request, Project $project, string $permission): array
     {
-        $project = Project::query()->lockForUpdate()->findOrFail($project->id);
-        $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
-        app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
-        app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $scope->id, 'category');
-        $member = $scope->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
-        $active = User::query()->whereKey($request->user()->id)->where('status', 'active')->exists();
-        abort_unless($member && $active && app(ScopedPermissionReadLock::class)->allows($request->user(), $scope, $permission), 403);
+        $scopeId = (int) $project->finance_scope_id;
+        $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+        abort_unless($parentId > 0, 404);
+        return app(ScopeWriteFence::class)->run([$parentId, $scopeId], function () use ($request, $project, $scopeId, $parentId, $permission): array {
+            $project = Project::query()->lockForUpdate()->findOrFail($project->id);
+            abort_unless((int) $project->finance_scope_id === $scopeId, 409);
+            $scope = FinanceScope::query()->lockForUpdate()->findOrFail($scopeId);
+            abort_unless((int) $scope->parent_scope_id === $parentId, 409);
+            app(ProjectMemberAccessGuard::class)->assertActiveScope($scope);
+            app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($request->user(), (int) $scope->id, 'category');
+            $member = $scope->members()->where('user_id', $request->user()->id)->where('status', 'active')->exists();
+            $active = User::query()->whereKey($request->user()->id)->where('status', 'active')->exists();
+            abort_unless($member && $active && app(ScopedPermissionReadLock::class)->allows($request->user(), $scope, $permission), 403);
 
-        return [$project, app(CategoryScopeService::class)->forUser($request->user(), FinanceContext::project($project))];
+            return [$project, app(CategoryScopeService::class)->forUser($request->user(), FinanceContext::project($project))];
+        });
     }
 }

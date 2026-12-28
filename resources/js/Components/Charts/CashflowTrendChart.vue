@@ -15,13 +15,12 @@ const props = defineProps({
 const page = usePage();
 const { t } = useI18nText();
 const currency = computed(() => props.currency || page.props.app?.currency || 'VND');
-const decimals = computed(() => page.props.app?.amount_decimals ?? 3);
 const hasData = computed(() => props.rows.some((row) => Number(row.income) || Number(row.expense)));
 const series = computed(() => [
     { name: t('income', 'Thu'), data: props.rows.map((row) => Number(row.income || 0)) },
     { name: t('expense', 'Chi'), data: props.rows.map((row) => Number(row.expense || 0)) },
 ]);
-const money = (value) => formatMoney(value, currency.value, decimals.value);
+const money = (value) => formatMoney(value, currency.value, page.props.app?.language);
 const options = computed(() => ({
     color: ['#0ab39c', '#f06548'],
     textStyle: { fontFamily: 'Inter, Segoe UI, sans-serif' },

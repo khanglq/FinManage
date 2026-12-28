@@ -16,10 +16,9 @@ const props = defineProps({
 const page = usePage();
 const { t } = useI18nText();
 const currency = computed(() => props.currency || page.props.app?.currency || 'VND');
-const decimals = computed(() => page.props.app?.amount_decimals ?? 3);
 const hasData = computed(() => props.rows.some((row) => Number(row.amount)));
 const series = computed(() => props.rows.map((row) => Number(row.amount || 0)));
-const money = (value) => formatMoney(value, currency.value, decimals.value);
+const money = (value) => formatMoney(value, currency.value, page.props.app?.language);
 const options = computed(() => ({
     color: props.colors,
     textStyle: { fontFamily: 'Inter, Segoe UI, sans-serif' },

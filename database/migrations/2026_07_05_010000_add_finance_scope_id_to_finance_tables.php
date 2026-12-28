@@ -63,6 +63,19 @@ return new class extends Migration
 
         $now = now();
 
+        // Record provenance only for an empty installation created by this
+        // migration. An existing installation with historical data is never
+        // assigned an inferred historical timezone.
+        $emptyInstall = ! DB::table('users')->exists() && ! DB::table('projects')->exists();
+        foreach ($this->financeTables as $table) {
+            $emptyInstall = $emptyInstall && ! DB::table($table)->exists();
+        }
+        $metadata = ['system_default' => true];
+        if ($emptyInstall) {
+            $metadata['currency_bootstrap'] = config('finmanage.currency', 'VND');
+            $metadata['timezone_bootstrap'] = app(\App\Services\Scopes\BusinessTimezone::class)->forNewScope();
+        }
+
         return (int) DB::table('finance_scopes')->insertGetId([
             'type' => FinanceScopeType::Organization->value,
             'parent_scope_id' => null,
@@ -71,7 +84,7 @@ return new class extends Migration
             'name' => DefaultOrganizationScopeService::NAME,
             'code' => DefaultOrganizationScopeService::CODE,
             'status' => 'active',
-            'metadata' => json_encode(['system_default' => true]),
+            'metadata' => json_encode($metadata, JSON_THROW_ON_ERROR),
             'created_at' => $now,
             'updated_at' => $now,
         ]);

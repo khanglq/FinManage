@@ -192,7 +192,7 @@ const goalTone = (goal) => {
             </div>
         </div>
 
-        <ContentCard :title="t('recent_transactions', 'Recent transactions')" :subtitle="t('recent_project_transactions_subtitle', 'Only project transactions from authorized projects are shown')" flush>
+        <ContentCard v-if="can('transactions.view')" :title="t('recent_transactions', 'Recent transactions')" :subtitle="t('recent_project_transactions_subtitle', 'Only project transactions from authorized projects are shown')" flush>
             <template #actions>
                 <Link v-if="can('transactions.view')" :href="`${basePath}/transactions`" class="btn btn-sm btn-outline-primary">{{ t('view_all', 'View all') }}</Link>
             </template>
@@ -210,7 +210,7 @@ const goalTone = (goal) => {
                     </thead>
                     <tbody>
                         <tr v-for="transaction in recent_transactions" :key="transaction.id">
-                            <td>{{ transaction.transaction_date || '-' }}</td>
+                            <td>{{ transaction.display_date || '-' }}</td>
                             <td class="fw-semibold">{{ transaction.name }}</td>
                             <td>{{ transaction.account || '-' }}</td>
                             <td>{{ transaction.project_category || '-' }}</td>

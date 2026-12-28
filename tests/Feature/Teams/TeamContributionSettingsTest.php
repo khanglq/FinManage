@@ -25,6 +25,37 @@ class TeamContributionSettingsTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_timezone_owner_can_access_scope_settings_without_contribution_settings_permission(): void
+    {
+        config(['finmanage.timezone_change_enabled' => true]);
+        $this->seed(PermissionSeeder::class);
+        [$team, $owner] = $this->teamWithOwner();
+        app(TeamScopeService::class)->roleForKey($team, 'team-owner')->revokePermissionTo('teams.contributions.settings.manage');
+        $this->actingAs($owner)->get("/teams/{$team->code}/settings")->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('activeScope.timezoneChangeAvailable', true)
+                ->where('canManageContributions', false)->where('accounts', [])->where('subCategories', []));
+        $this->putJson("/teams/{$team->code}/contribution-settings", [])->assertForbidden();
+    }
+
+    public function test_contribution_settings_wait_for_team_scope_change(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$team, $owner] = $this->teamWithOwner();
+        $account = $this->account($team, $owner);
+        $leaf = $this->subCategory($team, 'income');
+        $revision = (int) $team->fresh()->data_revision;
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'team-contribution-setting-fence', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+
+        $this->actingAs($owner)->putJson("/teams/{$team->code}/contribution-settings", [
+            'default_contribution_account_id' => $account->id,
+            'default_contribution_sub_category_id' => $leaf->id,
+        ])->assertStatus(409);
+        $this->assertDatabaseMissing('team_finance_settings', ['finance_scope_id' => $team->id]);
+        $this->assertSame($revision, (int) $team->fresh()->data_revision);
+    }
+
     public function test_settings_manager_can_open_scoped_settings_without_viewing_contributions(): void
     {
         $this->seed(PermissionSeeder::class);

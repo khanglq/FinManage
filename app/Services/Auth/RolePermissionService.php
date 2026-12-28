@@ -63,9 +63,14 @@ class RolePermissionService
     {
         $permissions = $data['permissions'] ?? [];
 
-        $this->assertRoleManagerWouldRemain($role, $permissions);
-
         return DB::transaction(function () use ($role, $data, $permissions): Role {
+            if ($role->project_id === null && $role->finance_scope_id === null) {
+                $guard = app(SystemUserManagerGuard::class);
+                $guard->lock();
+                $role = Role::query()->lockForUpdate()->findOrFail($role->id);
+                $guard->assertRoleChangePreservesManagers($role, $permissions);
+            }
+            $this->assertRoleManagerWouldRemain($role, $permissions);
             $role->update([
                 'name' => $data['name'],
                 'slug' => $role->project_id ? 'project-'.$role->project_id.'-'.$data['name'] : $data['name'],
@@ -88,9 +93,16 @@ class RolePermissionService
             throw ValidationException::withMessages(['role' => __('lang.role_delete_blocked')]);
         }
 
-        $this->assertRoleManagerWouldRemain($role, []);
-
-        $role->delete();
+        DB::transaction(function () use ($role): void {
+            if ($role->project_id === null && $role->finance_scope_id === null) {
+                $guard = app(SystemUserManagerGuard::class);
+                $guard->lock();
+                $role = Role::query()->lockForUpdate()->findOrFail($role->id);
+                $guard->assertRoleChangePreservesManagers($role, []);
+            }
+            $this->assertRoleManagerWouldRemain($role, []);
+            $role->delete();
+        });
     }
 
     public function roleHasProjectManagementPermission(Role $role): bool

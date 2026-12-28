@@ -21,9 +21,13 @@ final class ProjectFixture
                 'name' => $attributes['name'],
                 'code' => $attributes['code'],
                 'status' => $attributes['status'] ?? 'active',
+                'currency_code' => $attributes['currency_code'] ?? 'VND',
+                'business_timezone' => $organization->business_timezone,
             ]);
             $attributes['finance_scope_id'] = $scope->id;
         }
+
+        unset($attributes['currency_code']);
 
         return Project::create($attributes);
     }

@@ -25,6 +25,135 @@ class ProjectMemberAccessGuardTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_membership_changes_respect_the_scope_fence_and_version(): void
+    {
+        $f = $this->fixture();
+        $tag = (string) Str::uuid();
+        $role = Role::create(['finance_scope_id' => $f['scope']->id, 'project_id' => $f['project']->id, 'name' => 'fence-'.$tag, 'guard_name' => 'web']);
+        $before = (int) $f['scope']->fresh()->data_revision;
+        $this->actingAs($f['actor'])->patch('/projects/'.$f['project']->code.'/members/'.$f['member']->id, ['role_id' => $role->id])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertGreaterThan($before, (int) $f['scope']->fresh()->data_revision);
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-member-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $f['scope']->id, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $f['scope']->id)->update(['active_change_id' => $run]);
+        $this->patchJson('/projects/'.$f['project']->code.'/members/'.$f['member']->id, ['role_id' => $f['memberRole']->id])->assertStatus(409);
+        $this->assertDatabaseHas('model_has_roles', ['finance_scope_id' => $f['scope']->id, 'model_id' => $f['member']->id, 'role_id' => $role->id]);
+    }
+
+    public function test_project_settings_lock_the_scope_before_the_project_row(): void
+    {
+        $f = $this->fixture();
+        Role::query()->where('finance_scope_id', $f['scope']->id)->where('name', 'like', 'actor-%')->firstOrFail()
+            ->givePermissionTo('projects.update');
+        $order = [];
+        \Illuminate\Support\Facades\DB::listen(function (\Illuminate\Database\Events\QueryExecuted $query) use (&$order): void {
+            if ($query->connection->transactionLevel() < 2 || ! str_starts_with(strtolower($query->sql), 'select ')) return;
+            if (str_contains($query->sql, 'from "finance_scopes"')) $order[] = 'scope';
+            if (str_contains($query->sql, 'from "projects"')) $order[] = 'project';
+        });
+        \Illuminate\Support\Facades\DB::transaction(function () use ($f): void {
+            $method = new \ReflectionMethod(\App\Http\Controllers\Projects\ProjectController::class, 'lockProjectAccess');
+            $method->invoke(app(\App\Http\Controllers\Projects\ProjectController::class), $f['project'], $f['actor'], 'projects.update');
+        });
+        $this->assertContains('scope', $order);
+        $this->assertContains('project', $order);
+        $this->assertLessThan(array_search('project', $order, true), array_search('scope', $order, true));
+    }
+
+    public function test_project_invitation_acceptance_waits_for_scope_change(): void
+    {
+        $f = $this->fixture();
+        Mail::fake();
+        $invitee = User::factory()->create(['status' => 'active', 'email_verified_at' => now()]);
+        $service = app(ProjectInvitationService::class);
+        $invitation = $service->invite($f['project'], $invitee->email, $f['memberRole'], $f['actor']);
+        $token = $invitation->plainToken;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-accept-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $f['scope']->id, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $f['scope']->id)->update(['active_change_id' => $run]);
+        try {
+            $service->accept($token, $invitee);
+            $this->fail('Accepting membership must wait while the project scope is being converted.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertDatabaseMissing('finance_scope_members', ['finance_scope_id' => $f['scope']->id, 'user_id' => $invitee->id]);
+    }
+
+    public function test_project_invitation_acceptance_waits_for_parent_change(): void
+    {
+        $f = $this->fixture();
+        Mail::fake();
+        $invitee = User::factory()->create(['status' => 'active', 'email_verified_at' => now()]);
+        $service = app(ProjectInvitationService::class);
+        $invitation = $service->invite($f['project'], $invitee->email, $f['memberRole'], $f['actor']);
+        $token = $invitation->plainToken;
+        $parentId = (int) $f['scope']->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-accept-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        try {
+            $service->accept($token, $invitee);
+            $this->fail('Accepting membership must wait while the parent scope is being converted.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertDatabaseMissing('finance_scope_members', ['finance_scope_id' => $f['scope']->id, 'user_id' => $invitee->id]);
+    }
+
+    public function test_project_invitation_decline_waits_for_parent_change(): void
+    {
+        $f = $this->fixture();
+        Mail::fake();
+        $invitee = User::factory()->create(['status' => 'active', 'email_verified_at' => now()]);
+        $service = app(ProjectInvitationService::class);
+        $invitation = $service->invite($f['project'], $invitee->email, $f['memberRole'], $f['actor']);
+        $token = $invitation->plainToken;
+        $parentId = (int) $f['scope']->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-decline-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        try {
+            $service->decline($token, $invitee);
+            $this->fail('Declining membership must wait while the parent scope is being converted.');
+        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+        $this->assertSame('pending', $invitation->fresh()->status);
+    }
+
+    public function test_project_membership_waits_when_parent_organization_is_changing(): void
+    {
+        $f = $this->fixture();
+        $parentId = (int) $f['scope']->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $tag = (string) Str::uuid();
+        $role = Role::create(['finance_scope_id' => $f['scope']->id, 'project_id' => $f['project']->id, 'name' => 'parent-fence-'.$tag, 'guard_name' => 'web']);
+        $this->actingAs($f['actor'])->patchJson('/projects/'.$f['project']->code.'/members/'.$f['member']->id, ['role_id' => $role->id])
+            ->assertStatus(409);
+        $this->assertDatabaseHas('model_has_roles', ['finance_scope_id' => $f['scope']->id, 'model_id' => $f['member']->id, 'role_id' => $f['memberRole']->id]);
+    }
+
+    public function test_project_settings_wait_when_parent_organization_is_changing(): void
+    {
+        $f = $this->fixture();
+        Role::query()->where('finance_scope_id', $f['scope']->id)->where('name', 'like', 'actor-%')->firstOrFail()
+            ->givePermissionTo('projects.update');
+        $parentId = (int) $f['scope']->parent_scope_id;
+        $run = \Illuminate\Support\Facades\DB::table('migration_runs')->insertGetId(['run_key' => 'project-settings-parent-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $parentId, 'created_at' => now(), 'updated_at' => now()]);
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $parentId)->update(['active_change_id' => $run]);
+        $this->actingAs($f['actor'])->patchJson('/projects/'.$f['project']->code, [
+            'name' => 'Must wait', 'code' => $f['project']->code, 'status' => 'active',
+        ])->assertStatus(409);
+        $this->assertNotSame('Must wait', $f['project']->fresh()->name);
+    }
+
     private function fixture(string $memberStatus = 'active'): array
     {
         $this->seed(PermissionSeeder::class);

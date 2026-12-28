@@ -45,6 +45,10 @@ return [
             'description_key' => 'rbac_group_organizations_description',
             'sort_order' => 24,
             'permissions' => [
+                'organizations.profile.update' => [
+                    'label_key' => 'permission_organizations_profile_update',
+                    'description_key' => 'permission_organizations_profile_update_description',
+                ],
                 'organizations.members.manage' => [
                     'label_key' => 'permission_organizations_members_manage',
                     'description_key' => 'permission_organizations_members_manage_description',

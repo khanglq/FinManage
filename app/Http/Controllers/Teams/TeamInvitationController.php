@@ -56,10 +56,10 @@ class TeamInvitationController extends Controller
                 'permission_preview' => app(InvitationPermissionPreview::class)->forInvitation($invitation),
                 'account_unavailable' => (bool) $accountUnavailable,
                 'account_mismatch' => $request->user() && Str::lower(trim($request->user()->email)) !== Str::lower(trim($invitation->email)),
-                'requires_email_verification' => $request->user() && ! $request->user()->email_verified_at,
+                'requires_email_verification' => false,
                 'requires_registration' => ! $account,
                 'can_respond' => $request->user()
-                    && Str::lower($request->user()->email) === Str::lower($invitation->email),
+                    && Str::lower(trim($request->user()->email)) === Str::lower(trim($invitation->email)),
             ],
         ]);
     }

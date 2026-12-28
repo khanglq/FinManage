@@ -1,4 +1,6 @@
-﻿<script setup>
+<script setup>
+import { usePage as useScopePage } from '@inertiajs/vue3';
+import { scopeBusinessToday, scopeMonthStart } from '../../composables/scopeDate.js';
 import { computed, ref, watch } from 'vue';
 import { router, useForm, usePage } from '@inertiajs/vue3';
 import { ArrowUpCircle, Pencil, Plus, Scale, Trash2, WalletCards } from '@lucide/vue';
@@ -20,21 +22,71 @@ import { useI18nText } from '../../i18n';
 import { usePermissions } from '../../composables/usePermissions';
 import { sumReportAmounts } from '../Reports/reportMoneyMath';
 
+const scopePage = useScopePage();
 const props = defineProps({ budgets: Array, sub_categories: Array, budgetBasePath: { type: String, required: true } });
 const page = usePage();
 const { t } = useI18nText();
 const { can } = usePermissions();
 const editingId = ref(null);
-const currencyLocked = ref(false);
 const showFormModal = ref(false);
 const pendingConfirmation = ref(null);
 const form = useForm({
+    scope_settings_version: scopePage.props.activeScope?.settingsVersion ?? 0,
     sub_category_id: '',
-    period_start: new Date().toISOString().slice(0, 7) + '-01',
+    period_start: scopeMonthStart(scopePage.props.activeScope),
+    date_resolutions: {},
     amount: '',
-    currency_snapshot: page.props.app?.currency || 'VND',
+    currency_snapshot: page.props.activeScope?.currency || '',
     is_active: true,
 });
+const dateChoice = ref({ time: '00:00', candidates: [], message: '', loading: false });
+const editingPeriod = computed(() => props.budgets.find((budget) => budget.id === editingId.value)?.period_start?.slice(0, 10));
+const anchorDate = computed(() => editingId.value && form.period_start === editingPeriod.value
+    ? form.period_start : `${form.period_start.slice(0, 7)}-01`);
+
+function resetDateChoice() {
+    form.date_resolutions = {};
+    dateChoice.value = { time: '00:00', candidates: [], message: '', loading: false };
+}
+
+async function findDateChoices() {
+    const state = dateChoice.value;
+    const date = anchorDate.value;
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!form.period_start || !time) return;
+    form.date_resolutions = {};
+    state.loading = true;
+    state.message = '';
+    state.candidates = [];
+    try {
+        const params = new URLSearchParams({ date, time, scope_settings_version: String(form.scope_settings_version) });
+        const response = await fetch(`${props.budgetBasePath}/date-resolution?${params}`, { headers: { Accept: 'application/json' } });
+        const result = await response.json();
+        if (dateChoice.value !== state || anchorDate.value !== date || state.time !== time.slice(0, 5)) return;
+        if (!response.ok) state.message = result.errors?.scope_settings_version?.[0] || result.errors?.time?.[0] || result.message || t('scope_date_choice_failed');
+        else if (!result.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (result.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!result.candidates.length) state.message = t('scope_date_choice_no_time');
+        else {
+            state.candidates = result.candidates;
+            state.message = t(result.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing');
+        }
+    } catch {
+        state.message = t('scope_date_choice_failed');
+    } finally {
+        state.loading = false;
+    }
+}
+
+function selectDateChoice(offset) {
+    form.date_resolutions = { period_start: { time: `${dateChoice.value.time}:00`, offset_seconds: Number(offset) } };
+}
+
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+';
+    const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 const subCategoryOptions = computed(() => [
     { value: '', label: t('select_expense_sub_category', 'Chọn phân loại chi') },
     ...props.sub_categories.filter((sub) => sub.assignable || (editingId.value && String(props.budgets.find((budget) => budget.id === editingId.value)?.sub_category_id) === String(sub.id))).map((sub) => ({
@@ -42,10 +94,6 @@ const subCategoryOptions = computed(() => [
         label: `${sub.display_name || sub.name}${sub.assignable ? '' : ` (${t('archived', 'Đã lưu trữ')})`}`,
     })),
 ]);
-const currencyOptions = [
-    { value: 'VND', label: 'VND' },
-    { value: 'USD', label: 'USD' },
-];
 const summaryCurrency = computed(() => {
     const currencies = [...new Set(props.budgets.map((budget) => budget.currency))];
     return currencies.length === 1 && currencies[0] ? currencies[0] : null;
@@ -66,9 +114,10 @@ const copyText = computed(() => props.budgets.map((budget) => [
 
 function resetEditor() {
     editingId.value = null;
-    currencyLocked.value = false;
     form.reset();
-    form.period_start = new Date().toISOString().slice(0, 7) + '-01';
+    resetDateChoice();
+    form.scope_settings_version = Number(scopePage.props.activeScope?.settingsVersion ?? 0);
+    form.period_start = scopeMonthStart(scopePage.props.activeScope);
     form.clearErrors();
 }
 
@@ -102,12 +151,14 @@ function edit(budget) {
         return;
     }
 
+    resetDateChoice();
+    form.clearErrors();
+    form.scope_settings_version = Number(scopePage.props.activeScope?.settingsVersion ?? 0);
     editingId.value = budget.id;
     form.sub_category_id = budget.sub_category_id ? String(budget.sub_category_id) : '';
     form.period_start = String(budget.period_start).slice(0, 10);
     form.amount = budget.amount;
     form.currency_snapshot = budget.currency || '';
-    currencyLocked.value = Boolean(budget.currency);
     form.is_active = budget.is_active;
     showFormModal.value = true;
 }
@@ -219,6 +270,7 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
             @close="closeModal"
             @submit="submit"
         >
+            <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
             <FormField id="budget-sub-category" :label="t('expense_sub_category', 'Phân loại chi')" :error="form.errors.sub_category_id" required>
                 <AppSelect
                     id="budget-sub-category"
@@ -230,12 +282,11 @@ watch(() => page.url, openCreateFromQuery, { immediate: true });
                 />
             </FormField>
             <FormField id="budget-period" :label="t('budget_period', 'Kỳ ngân sách')" :error="form.errors.period_start" required>
-                <input id="budget-period" v-model="form.period_start" class="form-control" type="date">
+                <input id="budget-period" v-model="form.period_start" class="form-control" type="date" @input="resetDateChoice">
             </FormField>
-            <FormField id="budget-currency" :label="t('currency', 'Tiền tệ')" :error="form.errors.currency_snapshot" required>
-                <AppSelect id="budget-currency" v-model="form.currency_snapshot" :options="currencyOptions"
-                    :placeholder="t('select_currency', 'Chọn tiền tệ')" :disabled="currencyLocked" testid="budget-currency-select" />
-            </FormField>
+
+            <p class="form-text">{{ t('scope_currency_label') }} <strong>{{ form.currency_snapshot || t('currency_unknown') }}</strong></p>
+            <p v-if="form.errors.currency_snapshot" class="text-danger" role="alert">{{ form.errors.currency_snapshot }}</p>
             <FormField id="budget-amount" :label="t('amount', 'Số tiền')" :error="form.errors.amount" required>
                 <input id="budget-amount" v-model="form.amount" class="form-control" type="number" step="0.001" :placeholder="t('amount', 'Số tiền')">
             </FormField>

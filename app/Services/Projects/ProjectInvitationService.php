@@ -13,13 +13,16 @@ use App\Models\User;
 use App\Services\Invitations\InvitationLifetime;
 use App\Services\Invitations\InvitationMailDelivery;
 use App\Services\Invitations\InvitationTokenLookup;
+use App\Services\Organizations\OrganizationAccessAudit;
 use App\Services\Scopes\IdentityTransactionPolicy;
+use App\Services\Scopes\ScopeWriteFence;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class ProjectInvitationService
 {
@@ -109,19 +112,46 @@ final class ProjectInvitationService
 
     public function accept(string $plainToken, User $user): FinanceScopeInvitation
     {
-        $invitation = $this->resolve($plainToken);
+        $invitation = app(InvitationTokenLookup::class)->find($plainToken);
+        if (! $invitation || ! in_array($invitation->status, ['pending', 'accepted'], true)) {
+            throw new AuthorizationException(__('lang.invitation_invalid'));
+        }
+        if ($invitation->status === 'pending' && $invitation->expires_at->lessThanOrEqualTo(now())) {
+            $this->resolve($plainToken);
+        }
+        $this->assertProjectScope($invitation->financeScope);
         $this->authorizeInvitee($invitation, $user);
 
-        return DB::transaction(function () use ($invitation, $user, $plainToken): FinanceScopeInvitation {
+        $scopeId = (int) $invitation->finance_scope_id;
+        $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+        abort_unless($parentId > 0, 404);
+        return DB::transaction(function () use ($invitation, $user, $plainToken, $scopeId, $parentId): FinanceScopeInvitation {
+            app(ScopeWriteFence::class)->run([$parentId, $scopeId], static fn () => null);
             $project = Project::query()->where('finance_scope_id', $invitation->finance_scope_id)->lockForUpdate()->firstOrFail();
             $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+            abort_unless((int) $scope->parent_scope_id === $parentId, 409);
             app(ProjectMemberAccessGuard::class)->assertInvitationAvailable($project, $scope);
             $invitation = FinanceScopeInvitation::query()->with(['financeScope', 'role'])->lockForUpdate()->findOrFail($invitation->id);
             $user = User::query()->lockForUpdate()->findOrFail($user->id);
-            if ($invitation->status !== 'pending' || ! Hash::check($plainToken, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
+            if (! Hash::check($plainToken, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
                 throw new AuthorizationException(__('lang.invitation_invalid'));
             }
             $this->authorizeInvitee($invitation, $user);
+            if ($invitation->status === 'accepted') {
+                $acceptedByUser = DB::table('finance_scope_access_audits')->where('finance_scope_id', $scope->id)
+                    ->where('invitation_id', $invitation->id)->where('target_user_id', $user->id)
+                    ->where('action', 'invitation.accepted')->exists();
+                $activeMember = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
+                if (! $acceptedByUser || ! $activeMember) {
+                    throw new AuthorizationException(__('lang.invitation_invalid'));
+                }
+
+                return $invitation;
+            }
+            if ($invitation->status !== 'pending') {
+                throw new AuthorizationException(__('lang.invitation_invalid'));
+            }
             $role = $invitation->role;
 
             if (! $role instanceof Role) {
@@ -135,6 +165,9 @@ final class ProjectInvitationService
                 ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
             if ($activeMember) {
                 throw ValidationException::withMessages(['invitation' => __('lang.project_member_already_exists')]);
+            }
+            if ($user->email_verified_at === null) {
+                $user->forceFill(['email_verified_at' => now()])->save();
             }
             $claimed = FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
                 ->where('token_hash', $invitation->token_hash)->where('expires_at', '>', now())
@@ -150,6 +183,8 @@ final class ProjectInvitationService
                 $membership->update(['status' => 'active', 'joined_at' => $membership->joined_at ?? now(), 'removed_at' => null]);
             }
             $this->replaceProjectMemberRole($project, $user, $role);
+            app(OrganizationAccessAudit::class)->record($scope, $user, 'invitation.accepted', targetUserId: (int) $user->id,
+                roleId: (int) $role->id, invitationId: (int) $invitation->id);
 
             return $invitation->refresh();
         }, attempts: app(IdentityTransactionPolicy::class)->attempts());
@@ -204,9 +239,14 @@ final class ProjectInvitationService
         $invitation = $this->resolve($plainToken);
         $this->authorizeInvitee($invitation, $user);
 
-        return DB::transaction(function () use ($invitation, $user, $plainToken): FinanceScopeInvitation {
+        $scopeId = (int) $invitation->finance_scope_id;
+        $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+        abort_unless($parentId > 0, 404);
+        return DB::transaction(function () use ($invitation, $user, $plainToken, $scopeId, $parentId): FinanceScopeInvitation {
+            app(ScopeWriteFence::class)->run([$parentId, $scopeId], static fn () => null);
             $project = Project::query()->where('finance_scope_id', $invitation->finance_scope_id)->lockForUpdate()->firstOrFail();
             $scope = FinanceScope::query()->lockForUpdate()->findOrFail($project->finance_scope_id);
+            abort_unless((int) $scope->parent_scope_id === $parentId, 409);
             app(ProjectMemberAccessGuard::class)->assertInvitationAvailable($project, $scope);
             $current = FinanceScopeInvitation::query()->where('finance_scope_id', $scope->id)->lockForUpdate()->findOrFail($invitation->id);
             $user = User::query()->lockForUpdate()->findOrFail($user->id);
@@ -234,17 +274,26 @@ final class ProjectInvitationService
         }
 
         if ($invitation->expires_at->lessThanOrEqualTo(now())) {
-            DB::transaction(function () use ($invitation): void {
-                $project = Project::query()->where('finance_scope_id', $invitation->finance_scope_id)->lockForUpdate()->first();
-                if (! $project) return;
-                $scope = FinanceScope::query()->lockForUpdate()->find($project->finance_scope_id);
-                $parent = $scope ? FinanceScope::query()->whereKey($scope->parent_scope_id)->sharedLock()->first() : null;
-                if (! $scope || $scope->type !== FinanceScopeType::Project || $scope->status !== 'active'
-                    || ! $parent || $parent->type !== FinanceScopeType::Organization || $parent->status !== 'active') return;
-                FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
-                    ->where('token_hash', $invitation->token_hash)->where('expires_at', '<=', now())
-                    ->update(['status' => 'expired']);
-            }, attempts: app(IdentityTransactionPolicy::class)->attempts());
+            $scopeId = (int) $invitation->finance_scope_id;
+            $parentId = (int) FinanceScope::query()->whereKey($scopeId)->value('parent_scope_id');
+            if ($parentId > 0) {
+                try {
+                    app(ScopeWriteFence::class)->run([$parentId, $scopeId], function () use ($invitation, $scopeId, $parentId): bool {
+                        $scope = FinanceScope::query()->find($scopeId);
+                        $parent = FinanceScope::query()->find($parentId);
+                        $project = Project::query()->where('finance_scope_id', $scopeId)->lockForUpdate()->first();
+                        if (! $project || ! $scope || (int) $scope->parent_scope_id !== $parentId
+                            || $scope->type !== FinanceScopeType::Project || $scope->status !== 'active'
+                            || ! $parent || $parent->type !== FinanceScopeType::Organization || $parent->status !== 'active') return false;
+
+                        return FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
+                            ->where('token_hash', $invitation->token_hash)->where('expires_at', '<=', now())
+                            ->update(['status' => 'expired']) === 1;
+                    }, didWrite: static fn (bool $updated): bool => $updated);
+                } catch (ConflictHttpException) {
+                    // Expiry is already effective; defer only the status write until the fence clears.
+                }
+            }
 
             throw new AuthorizationException(__('lang.invitation_expired_message'));
         }
@@ -263,10 +312,10 @@ final class ProjectInvitationService
 
     private function authorizeInvitee(FinanceScopeInvitation $invitation, User $user): void
     {
-        if ($user->trashed() || $user->status !== 'active' || $user->email_verified_at === null) {
+        if ($user->trashed() || $user->status !== 'active') {
             throw new AuthorizationException(__('lang.invitation_account_inactive'));
         }
-        if (Str::lower($user->email) !== Str::lower($invitation->email)) {
+        if (Str::lower(trim($user->email)) !== Str::lower(trim($invitation->email))) {
             throw new AuthorizationException(__('lang.invitation_wrong_email'));
         }
     }

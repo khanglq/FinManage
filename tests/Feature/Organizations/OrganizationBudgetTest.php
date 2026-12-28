@@ -24,6 +24,26 @@ class OrganizationBudgetTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_organization_budget_rejects_stale_scope_settings(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $scope = app(OrganizationScopeService::class)->create($owner, ['name' => 'Budget zone', 'code' => 'BUDGET-ZONE']);
+        $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expense', 'type' => 'expense']);
+        $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Leaf']);
+        $role = Role::where('finance_scope_id', $scope->id)->where('name', 'organization-owner')->firstOrFail();
+        RoleCategoryPermission::create(['role_id' => $role->id, 'category_id' => $category->id]);
+        $url = '/organizations/'.$scope->code.'/budgets';
+        $data = ['sub_category_id' => $leaf->id, 'period_start' => '2026-12-01', 'amount' => '100', 'currency_snapshot' => 'VND'];
+        $this->actingAs($owner)->post($url, $data)->assertSessionHasNoErrors();
+        $budget = Budget::where('finance_scope_id', $scope->id)->firstOrFail();
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $scope->id)->update(['settings_version' => 1]);
+        $this->postJson($url, [...$data, 'period_start' => '2027-01-01', 'scope_settings_version' => 0])->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->putJson($url.'/'.$budget->id, [...$data, 'scope_settings_version' => 0])->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $this->put($url.'/'.$budget->id, [...$data, 'amount' => '150', 'scope_settings_version' => 1])->assertSessionHasNoErrors();
+        $this->assertSame('150.000', $budget->fresh()->amount);
+    }
+
     public function test_legacy_budget_url_is_not_available(): void
     {
         $user = $this->authorizeAsAdmin(User::factory()->create(['status' => 'active']));

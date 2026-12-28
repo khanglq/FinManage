@@ -22,6 +22,33 @@ class OrganizationRollUpHttpTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_mapping_date_resolution_enforces_org_permission_version_and_valid_choice(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $user = User::factory()->create(['status' => 'active']);
+        $project = \Tests\Support\ProjectFixture::create(['created_by_user_id' => $user->id, 'name' => 'DST Map Project', 'code' => 'DST-MAP-PROJECT']);
+        $org = $project->financeScope->parent;
+        \Illuminate\Support\Facades\DB::table('finance_scopes')->where('id', $org->id)->update(['business_timezone' => 'America/Havana']);
+        $source = $this->subCategory('DST source', $project);
+        $target = $this->subCategory('DST target', scope: $org);
+        $this->grantMappingAccess($user, $org, $project, $source);
+        $base = '/organizations/default-organization/category-mappings';
+        $query = http_build_query(['scope_settings_version' => 0, 'date' => '2020-11-01', 'time' => '00:00:00']);
+        $this->actingAs($user)->getJson($base.'/date-resolution?'.$query)->assertOk()->assertJsonCount(2, 'candidates');
+        $this->getJson($base.'/date-resolution?'.str_replace('scope_settings_version=0', 'scope_settings_version=99', $query))
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $payload = ['source_sub_category_id' => $source->id, 'target_sub_category_id' => $target->id,
+            'effective_from' => '2020-11-01', 'scope_settings_version' => 0,
+            'date_resolutions' => ['effective_from' => ['time' => '00:00:00', 'offset_seconds' => -10000]]];
+        $this->postJson($base, $payload)->assertUnprocessable()->assertJsonValidationErrors('effective_from');
+        $this->assertDatabaseCount('finance_category_mappings', 0);
+        $payload['date_resolutions']['effective_from']['offset_seconds'] = -18000;
+        $this->postJson($base, $payload)->assertRedirect();
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'finance_category_mapping',
+            'field_key' => 'effective_from', 'instant_utc' => '2020-11-01 05:00:00.000000']);
+        $this->actingAs(User::factory()->create(['status' => 'active']))->getJson($base.'/date-resolution?'.$query)->assertNotFound();
+    }
+
     public function test_rollup_requires_its_explicit_organization_permission(): void
     {
         $this->seed(PermissionSeeder::class);
@@ -39,7 +66,7 @@ class OrganizationRollUpHttpTest extends TestCase
         $this->get('/organization/roll-up-report')->assertNotFound();
     }
 
-    public function test_rollup_only_organization_member_receives_summary_but_not_project_details(): void
+    public function test_rollup_only_organization_member_cannot_see_project_finances(): void
     {
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
@@ -60,8 +87,9 @@ class OrganizationRollUpHttpTest extends TestCase
         app(PermissionProvider::class)->assignRole($manager, $organization, $role->id);
         FinanceScopeMember::create(['finance_scope_id' => $organization->id, 'user_id' => $manager->id, 'status' => 'active']);
         $this->actingAs($manager)->get('/organizations/SUMMARY-ORG/roll-up-report')->assertOk()
-            ->assertInertia(fn (Assert $page) => $page->where('report.totals_by_currency.VND.expense_total', '300000.000')
-                ->where('report.rows.0.transactions', []));
+            ->assertInertia(fn (Assert $page) => $page->where('report.totals_by_currency.VND.expense_total', '0.000')
+                ->where('report.totals.transactions_count', 0)
+                ->where('report.rows', []));
         $this->get('/projects/SUMMARY-PROJECT/transactions/'.$transaction->id.'/receipt')->assertNotFound();
     }
 

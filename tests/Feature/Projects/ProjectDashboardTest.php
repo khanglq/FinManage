@@ -22,6 +22,42 @@ class ProjectDashboardTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_project_dashboard_displays_planned_date_without_an_actual_date(): void
+    {
+        $fixture = $this->projectDashboardFixture();
+        $account = Account::where('project_id', $fixture['project']->id)->firstOrFail();
+        $leaf = SubCategory::where('project_id', $fixture['project']->id)->where('name', 'Material')->firstOrFail();
+        \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id,
+            'finance_scope_id' => $fixture['project']->finance_scope_id, 'account_id' => $account->id,
+            'sub_category_id' => $leaf->id, 'name' => 'Future dashboard item', 'type' => 'upcoming_expense',
+            'status' => 'upcoming', 'amount' => '100', 'transaction_date' => null, 'due_date' => '2030-01-10']);
+        $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code)->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('recent_transactions.0.name', 'Future dashboard item')
+                ->where('recent_transactions.0.display_date', '2030-01-10')
+                ->where('recent_transactions.0.transaction_date', null));
+    }
+
+    public function test_dashboard_does_not_expose_transaction_details_without_transaction_permission(): void
+    {
+        $fixture = $this->projectDashboardFixture();
+        Role::query()->where('name', 'project-dashboard-role')->firstOrFail()->revokePermissionTo('transactions.view');
+
+        $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code)
+            ->assertOk()->assertInertia(fn (Assert $page) => $page
+                ->has('recent_transactions', 0));
+    }
+
+    public function test_dashboard_hides_account_balance_without_balance_permission(): void
+    {
+        $fixture = $this->projectDashboardFixture();
+        Role::query()->where('name', 'project-dashboard-role')->firstOrFail()->revokePermissionTo('accounts.balance.view');
+
+        $this->actingAs($fixture['user'])->get('/projects/'.$fixture['project']->code)
+            ->assertOk()->assertInertia(fn (Assert $page) => $page
+                ->where('summary.account_balance_total', null)
+                ->where('summary_by_currency.VND.account_balance_total', null));
+    }
+
     public function test_dashboard_and_budget_enforce_canonical_category_permission(): void
     {
         $fixture = $this->projectDashboardFixture();
@@ -47,11 +83,13 @@ class ProjectDashboardTest extends TestCase
         $fixture = $this->projectDashboardFixture();
         $account = Account::query()->where('project_id', $fixture['project']->id)->firstOrFail();
         \Illuminate\Support\Facades\DB::table('accounts')->where('id', $account->id)->update(['currency' => 'VND']);
-        $usd = Account::create(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'finance_scope_id' => $fixture['project']->finance_scope_id, 'name' => 'USD Wallet', 'currency' => 'USD', 'opening_balance' => '20']);
+        $fixture['project']->financeScope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'project_id' => $fixture['project']->id, 'finance_scope_id' => $fixture['project']->finance_scope_id, 'name' => 'USD Wallet', 'currency' => 'USD', 'opening_balance' => '20']);
         $projectSub = SubCategory::query()->where('project_id', $fixture['project']->id)->where('name', 'Material')->firstOrFail();
         $this->transaction($fixture['project'], $usd, 'USD expense', 'expense', '5.25', null, $projectSub);
         $pending = $this->transaction($fixture['project'], $usd, 'USD pending', 'expense', '10', null, $projectSub);
-        $pending->update(['status' => 'pending_confirmation']);
+        $pending->status = 'pending_confirmation';
+        \Tests\Support\LegacyCurrencyFixture::saveTransaction($pending);
 
         $this->actingAs($fixture['user'])->get("/projects/{$fixture['project']->code}")
             ->assertOk()->assertInertia(fn (Assert $page) => $page
@@ -99,7 +137,8 @@ class ProjectDashboardTest extends TestCase
         Role::query()->where('name', 'project-dashboard-role')->firstOrFail()->givePermissionTo('accounts.global.use');
         $other = User::factory()->create();
         $scope = app(\App\Services\Scopes\PersonalFinanceScopeService::class)->getOrCreateForUser($other);
-        Account::create(['created_by_user_id' => $other->id, 'finance_scope_id' => $scope->id, 'name' => 'Private USD', 'currency' => 'USD', 'opening_balance' => '100']);
+        $scope->update(['currency_code' => 'USD']);
+        \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $other->id, 'finance_scope_id' => $scope->id, 'name' => 'Private USD', 'currency' => 'USD', 'opening_balance' => '100']);
 
         $this->actingAs($fixture['user'])->get("/projects/{$fixture['project']->code}")
             ->assertOk()->assertInertia(fn (Assert $page) => $page
@@ -112,7 +151,8 @@ class ProjectDashboardTest extends TestCase
         $fixture = $this->projectDashboardFixture();
         Role::query()->where('name', 'project-dashboard-role')->firstOrFail()->givePermissionTo('accounts.global.use');
         $organization = $fixture['project']->financeScope->parent;
-        Account::create(['created_by_user_id' => $fixture['user']->id, 'finance_scope_id' => $organization->id,
+        $organization->update(['currency_code' => 'USD']);
+        \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $fixture['user']->id, 'finance_scope_id' => $organization->id,
             'name' => 'Organization-only USD', 'currency' => 'USD', 'opening_balance' => '100']);
 
         $this->actingAs($fixture['user'])->get("/projects/{$fixture['project']->code}")
@@ -210,7 +250,7 @@ class ProjectDashboardTest extends TestCase
             ['type' => 'sub_category', 'id' => $projectSub->id],
         ]);
 
-        $account = Account::create([
+        $account = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,
@@ -218,7 +258,7 @@ class ProjectDashboardTest extends TestCase
             'currency' => 'VND',
             'opening_balance' => '100.000',
         ]);
-        $otherAccount = Account::create([
+        $otherAccount = \Tests\Support\LegacyCurrencyFixture::account([
             'created_by_user_id' => $user->id,
             'project_id' => $otherProject->id,
             'finance_scope_id' => $otherProject->finance_scope_id,
@@ -306,7 +346,7 @@ class ProjectDashboardTest extends TestCase
         ?SubCategory $commonSubCategory = null,
         ?SubCategory $projectSubCategory = null,
     ): Transaction {
-        return Transaction::create([
+        return \Tests\Support\LegacyCurrencyFixture::transaction([
             'created_by_user_id' => $account->created_by_user_id,
             'project_id' => $project->id,
             'finance_scope_id' => $project->finance_scope_id,

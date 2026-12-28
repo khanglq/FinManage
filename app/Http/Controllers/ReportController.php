@@ -72,7 +72,7 @@ class ReportController extends Controller
 
     public function incomeVsExpense(Request $request): Response
     {
-        $year = (int) $request->integer('year', now()->year);
+        $year = $this->reportYear($request);
         $transactions = $this->historicalTransactions($request)
             ->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value])
             ->where('status', 'settled')
@@ -111,7 +111,7 @@ class ReportController extends Controller
 
     public function monthly(Request $request): Response
     {
-        $year = (int) $request->integer('year', now()->year);
+        $year = $this->reportYear($request);
         $type = $request->string('type')->toString();
         $transactions = $this->historicalTransactions($request)
             ->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value])
@@ -310,7 +310,7 @@ class ReportController extends Controller
 
     private function exportIncomeVsExpense(Request $request): StreamedResponse
     {
-        $year = (int) $request->integer('year', now()->year);
+        $year = $this->reportYear($request);
         $transactions = $this->historicalTransactions($request)
             ->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value])
             ->where('status', 'settled')
@@ -345,7 +345,7 @@ class ReportController extends Controller
 
     private function exportMonthly(Request $request): StreamedResponse
     {
-        $year = (int) $request->integer('year', now()->year);
+        $year = $this->reportYear($request);
         $type = $request->string('type')->toString();
         $transactions = $this->historicalTransactions($request)
             ->whereIn('type', [TransactionType::Income->value, TransactionType::Expense->value])
@@ -394,6 +394,19 @@ class ReportController extends Controller
         return '/organizations/'.rawurlencode($this->organizationScope($request)->code).'/reports';
     }
 
+    private function reportYear(Request $request): int
+    {
+        if ($request->filled('year')) {
+            return (int) $request->integer('year');
+        }
+        try {
+            return app(\App\Services\Scopes\BusinessClock::class)
+                ->localInstant($this->organizationScope($request)->business_timezone)->year;
+        } catch (\InvalidArgumentException) {
+            abort(409, __('lang.business_timezone_unknown'));
+        }
+    }
+
     private function organizationScope(Request $request): FinanceScope
     {
         $scope = $request->attributes->get('financeScope');
@@ -425,54 +438,90 @@ class ReportController extends Controller
 
     private function exportCategories(Request $request): StreamedResponse
     {
-        $report = app(CommonCategoryReportQuery::class)
-            ->handle($request->user(), $request->string('scope')->toString(), $this->organizationScope($request));
+        $organization = $this->organizationScope($request);
+        $actor = $request->user();
+        $mode = $request->string('scope')->toString();
 
-        return $this->streamCsv('finmanage-report-common-categories.csv', [
-            [
-                'category',
-                'sub_category',
-                'income_total',
-                'expense_total',
-                'net_total',
-                'transactions_count',
-                'global_transactions_count',
-                'project_transactions_count',
-                'projects',
-                'currency',
-            ],
-            ...$report['rows']->map(fn (array $row): array => [
-                $row['category'],
-                $row['sub_category'],
-                $row['income_total'],
-                $row['expense_total'],
-                $row['net_total'],
-                $row['transactions_count'],
-                $row['global_transactions_count'],
-                $row['project_transactions_count'],
-                collect($row['projects'])->pluck('name')->implode('; '),
-                $row['currency'],
-            ])->all(),
-        ]);
+        return $this->streamCsv('finmanage-report-common-categories.csv', function () use ($organization, $actor, $mode): array {
+            $actor = $actor->fresh();
+            $organization = $organization->fresh();
+            abort_unless($actor && $organization && $actor->status === 'active', 403);
+            abort_unless(\App\Models\User::query()->whereKey($actor->id)->where('status', 'active')->lockForUpdate()->first(), 403);
+            abort_unless(\App\Models\FinanceScopeMember::query()->where('finance_scope_id', $organization->id)
+                ->where('user_id', $actor->id)->where('status', 'active')->lockForUpdate()->first(), 403);
+            $permissions = app(\App\Infrastructure\Auth\ScopedPermissionReadLock::class);
+            abort_unless($permissions->allows($actor, $organization, 'reports.categories.view')
+                && $permissions->allows($actor, $organization, 'reports.export'), 403);
+            // The report's normal reads may use an older MySQL snapshot than
+            // the locking reads above. Do not publish it if Org grants changed.
+            $snapshotRoles = app(\App\Contracts\Auth\PermissionProvider::class)->roleIdsForUserInScope($actor, $organization);
+            $currentRoles = \Illuminate\Support\Facades\DB::table('model_has_roles')
+                ->where('model_type', $actor->getMorphClass())->where('model_id', $actor->id)
+                ->where('finance_scope_id', $organization->id)->orderBy('role_id')
+                ->lockForUpdate()->pluck('role_id')->map(fn ($id): int => (int) $id)->unique()->values()->all();
+            abort_if($snapshotRoles !== $currentRoles, 409);
+            $grants = \App\Models\RoleCategoryPermission::query()->whereIn('role_id', $currentRoles)->orderBy('id');
+            $columns = ['id', 'role_id', 'category_id', 'sub_category_id'];
+            $currentGrants = (clone $grants)->lockForUpdate()->get($columns)->toArray();
+            $snapshotGrants = (clone $grants)->get($columns)->toArray();
+            abort_if($currentGrants !== $snapshotGrants, 409);
+            abort_unless(app(\App\Infrastructure\Auth\CategoryScopeSnapshotLock::class)->matches((int) $organization->id), 409);
+            $report = app(CommonCategoryReportQuery::class)->handle($actor, $mode, $organization);
+
+            return [
+                [
+                    'category',
+                    'sub_category',
+                    'income_total',
+                    'expense_total',
+                    'net_total',
+                    'transactions_count',
+                    'global_transactions_count',
+                    'project_transactions_count',
+                    'projects',
+                    'currency',
+                ],
+                ...$report['rows']->map(fn (array $row): array => [
+                    $row['category'],
+                    $row['sub_category'],
+                    $row['income_total'],
+                    $row['expense_total'],
+                    $row['net_total'],
+                    $row['transactions_count'],
+                    $row['global_transactions_count'],
+                    $row['project_transactions_count'],
+                    collect($row['projects'])->pluck('name')->implode('; '),
+                    $row['currency'],
+                ])->all(),
+            ];
+        });
     }
 
     /**
-     * @param  array<int, array<int, mixed>>  $rows
+     * @param  array<int, array<int, mixed>>|\Closure(): array<int, array<int, mixed>>  $rows
      */
-    private function streamCsv(string $filename, array $rows): StreamedResponse
+    private function streamCsv(string $filename, array|\Closure $rows): StreamedResponse
     {
         return response()->streamDownload(function () use ($rows): void {
-            $output = fopen('php://output', 'wb');
+            $write = function () use ($rows): void {
+                $rows = $rows instanceof \Closure ? $rows() : $rows;
+                $output = fopen('php://output', 'wb');
 
-            if ($output === false) {
-                return;
+                if ($output === false) {
+                    return;
+                }
+
+                foreach ($rows as $row) {
+                    fputcsv($output, $row);
+                }
+
+                fclose($output);
+            };
+            if ($rows instanceof \Closure) {
+                \Illuminate\Support\Facades\DB::transaction($write);
+            } else {
+                $write();
             }
-
-            foreach ($rows as $row) {
-                fputcsv($output, $row);
-            }
-
-            fclose($output);
         }, $filename, [
             'Content-Type' => 'text/csv; charset=UTF-8',
         ]);
@@ -507,7 +556,7 @@ class ReportController extends Controller
         return $reports;
     }
 
-    private function permissionForReport(string $key): ?string
+    public function permissionForReport(string $key): ?string
     {
         foreach (self::REPORTS as $report) {
             if ($report['key'] === $key) {

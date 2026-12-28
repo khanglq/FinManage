@@ -6,9 +6,10 @@ import ContentCard from '../../Components/Ui/ContentCard.vue';
 import FormField from '../../Components/Form/FormField.vue';
 import ConfirmDialog from '../../Components/Ui/ConfirmDialog.vue';
 import StatusBadge from '../../Components/Ui/StatusBadge.vue';
+import ScopeTimezoneSettings from '../../Components/Scope/ScopeTimezoneSettings.vue';
 import { useI18nText } from '../../i18n';
 
-const props = defineProps({ organization: { type: Object, required: true }, version: { type: String, required: true } });
+const props = defineProps({ organization: { type: Object, required: true }, version: { type: String, required: true }, lifecycleEnabled: { type: Boolean, default: false } });
 const { t } = useI18nText();
 const showConfirmation = ref(false);
 const form = useForm({ name: props.organization.name, status: props.organization.status, version: props.version });
@@ -32,6 +33,8 @@ function confirmStatus() {
 <template>
     <AuthenticatedLayout :title="t('organization_settings', 'Cài đặt tổ chức')" :subtitle="organization.name">
         <ContentCard :title="t('organization_settings', 'Cài đặt tổ chức')">
+            <ScopeTimezoneSettings />
+            <template v-if="lifecycleEnabled">
             <p><StatusBadge :tone="organization.status === 'active' ? 'success' : 'neutral'">{{ organization.status === 'active' ? t('status_active', 'Đang hoạt động') : t('status_archived', 'Đã lưu trữ') }}</StatusBadge></p>
             <p class="text-muted">{{ t('organization_lifecycle_help', 'Khi lưu trữ, các thao tác ghi của tổ chức và dự án con bị chặn; lịch sử được giữ. Chủ tổ chức có thể khôi phục sau.') }}</p>
             <div v-if="form.errors.version" class="alert alert-danger" role="alert">{{ form.errors.version }}</div>
@@ -46,6 +49,7 @@ function confirmStatus() {
                     </button>
                 </div>
             </form>
+            </template>
         </ContentCard>
         <ConfirmDialog :show="showConfirmation" :message="organization.status === 'active' ? t('organization_archive_confirm', 'Lưu trữ tổ chức này và khóa các thao tác ghi?') : t('organization_restore_confirm', 'Khôi phục tổ chức này?')" @cancel="showConfirmation = false" @confirm="confirmStatus" />
     </AuthenticatedLayout>

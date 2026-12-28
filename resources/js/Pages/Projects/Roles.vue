@@ -199,6 +199,7 @@ function confirmDelete() {
             <div class="row g-3">
                 <div class="col-lg-7">
                     <h3 class="form-section-title">{{ t('permission_matrix', 'Permission matrix') }}</h3>
+                    <p class="text-muted small">{{ t('project_report_permissions_help') }}</p>
                     <PermissionMatrix v-model="form.permissions" :groups="permissionGroups" />
                     <div v-if="form.errors.permissions" class="invalid-feedback d-block">{{ form.errors.permissions }}</div>
                 </div>

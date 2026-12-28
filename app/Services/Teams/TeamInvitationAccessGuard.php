@@ -11,12 +11,18 @@ use App\Models\Role;
 use App\Models\User;
 use App\Services\Auth\CategoryScopeService;
 use App\Services\Import\ImportAuthorizationSnapshotGuard;
+use App\Services\Scopes\ScopeWriteFence;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 final class TeamInvitationAccessGuard
 {
     public function lock(User $actor, FinanceScope $team): FinanceScope
     {
+        if (DB::transactionLevel() < 1) {
+            throw new \LogicException('Team invitation locks require a caller-owned transaction.');
+        }
+        app(ScopeWriteFence::class)->run([(int) $team->id], static fn () => null);
         $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
         $this->assertActive($team);
         app(ImportAuthorizationSnapshotGuard::class)->lockAndVerify($actor, (int) $team->id, 'role_key');

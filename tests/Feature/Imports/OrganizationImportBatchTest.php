@@ -17,6 +17,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
@@ -31,10 +32,13 @@ class OrganizationImportBatchTest extends TestCase
             'projects.view', 'projects.create', 'categories.update', 'reports.categories.view', 'reports.rollup.view', 'dashboard.view'] as $permission) {
             Permission::findOrCreate($permission, 'web');
         }
-        config(['filesystems.disks.local.root' => base_path('.local-work/b06-org-import-tests/'.Str::uuid())]);
+        $run = base_path('.local-work/runs/phpunit/p02c-import/'
+            .now()->setTimezone('Asia/Ho_Chi_Minh')->format('Ymd-His').'-test-'.Str::uuid());
+        config(['filesystems.disks.local.root' => $run.'/private']);
+        app('filesystem')->forgetDisk('local');
         $tag = (string) Str::uuid();
         $actor = User::factory()->create(['status' => 'active', 'email' => $tag.'@b06.test']);
-        $scope = FinanceScope::create(['type' => 'organization', 'status' => 'active', 'name' => 'Import '.$tag, 'code' => 'import-'.$tag, 'owner_user_id' => $actor->id]);
+        $scope = FinanceScope::create(['type' => 'organization', 'status' => 'active', 'name' => 'Import '.$tag, 'code' => 'import-'.$tag, 'owner_user_id' => $actor->id, 'business_timezone' => 'Asia/Ho_Chi_Minh']);
         FinanceScopeMember::create(['finance_scope_id' => $scope->id, 'user_id' => $actor->id, 'status' => 'active', 'joined_at' => now()]);
         $base = '/organizations/'.$scope->code.'/transactions/import';
         $role = Role::create(['finance_scope_id' => $scope->id, 'name' => 'b06-import-'.$tag, 'slug' => 'b06-import-'.$tag, 'guard_name' => 'web', 'is_system' => false]);
@@ -46,7 +50,7 @@ class OrganizationImportBatchTest extends TestCase
         $leaf->update(['path' => '/'.$leaf->id.'/']);
         RoleCategoryPermission::create(['role_id' => $role->id, 'sub_category_id' => $leaf->id]);
         $csv = "account_id,sub_category_id,type,name,amount,transaction_date,due_date,reference,description\n{$account->id},{$leaf->id},expense,{$tag},1000,2026-11-20,,,\n";
-        $inputDir = base_path('.local-work/b06-org-import-input/'.$tag);
+        $inputDir = $run.'/input';
         mkdir($inputDir, 0777, true);
         $uploadPath = $inputDir.'/b06.csv';
         file_put_contents($uploadPath, $csv);
@@ -83,6 +87,15 @@ class OrganizationImportBatchTest extends TestCase
         $secondTag = (string) Str::uuid();
         $pending = app(PreviewImport::class)->handle($actor, null, str_replace($tag, $secondTag, $csv), 'b06-revoked.csv', $scope);
         $this->assertSame('ready', $pending->status);
+        DB::table('finance_scopes')->where('id', $scope->id)->increment('settings_version');
+        try {
+            app(CommitImport::class)->handle($actor, null, $pending->id, $pending->file_digest, $scope);
+            $this->fail('A stale Organization import must be previewed again.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('batch', $exception->errors());
+            $this->assertDatabaseMissing('transactions', ['name' => $secondTag]);
+        }
+        $pending = app(PreviewImport::class)->handle($actor, null, str_replace($tag, $secondTag, $csv), 'b06-revoked.csv', $scope->fresh());
         DB::table('role_has_permissions')->where('role_id', $role->id)
             ->where('permission_id', DB::table('permissions')->where('name', 'transactions.import')->value('id'))
             ->update(['permission_id' => DB::table('permissions')->where('name', 'dashboard.view')->value('id')]);

@@ -20,6 +20,8 @@ class FinanceScope extends Model
         'name',
         'code',
         'status',
+        'business_timezone',
+        'currency_code',
         'metadata',
     ];
 

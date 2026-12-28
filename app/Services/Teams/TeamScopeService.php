@@ -4,6 +4,8 @@ namespace App\Services\Teams;
 
 use App\Contracts\Auth\PermissionProvider;
 use App\Enums\FinanceScopeType;
+use App\Services\Scopes\BusinessTimezone;
+use App\Services\Scopes\ScopeWriteFence;
 use App\Infrastructure\Auth\ScopedPermissionReadLock;
 use App\Models\FinanceScope;
 use App\Models\FinanceScopeMember;
@@ -49,6 +51,8 @@ final class TeamScopeService
                         'name' => $data['name'],
                         'code' => $code,
                         'status' => 'active',
+                        'currency_code' => app(\App\Services\Finance\CurrencyCatalog::class)->forNewScope($data['currency'] ?? null),
+                        'business_timezone' => app(BusinessTimezone::class)->forNewScope($data['business_timezone'] ?? null),
                         'metadata' => array_filter([
                             'description' => $data['description'] ?? null,
                         ]),
@@ -89,10 +93,12 @@ final class TeamScopeService
     ): FinanceScopeMember {
         $this->assertTeam($team);
 
-        return DB::transaction(function () use ($team, $member, $roleKey): FinanceScopeMember {
+        return app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($team, $member, $roleKey): FinanceScopeMember {
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             $this->assertTeam($team);
             abort_unless($team->status === 'active', 404);
+            // Personal settings changes lock the owner before validating new memberships.
+            User::query()->whereKey($member->id)->lockForUpdate()->firstOrFail();
             $membership = FinanceScopeMember::query()
                 ->where('finance_scope_id', $team->id)
                 ->where('user_id', $member->id)
@@ -161,7 +167,7 @@ final class TeamScopeService
     {
         $this->assertTeam($team);
 
-        DB::transaction(function () use ($team, $member, $actor): void {
+        app(ScopeWriteFence::class)->run([(int) $team->id], function () use ($team, $member, $actor): void {
             $team = FinanceScope::query()->lockForUpdate()->findOrFail($team->id);
             $this->assertTeam($team);
             abort_unless($team->status === 'active', 404);
@@ -230,6 +236,7 @@ final class TeamScopeService
                     'transactions.delete',
                     'reports.view',
                     'reports.categories.view',
+                    'reports.export',
                 ],
             ],
             'team-admin' => [

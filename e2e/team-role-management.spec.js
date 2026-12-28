@@ -16,6 +16,8 @@ test('team owner configures an existing role without changing the owner role', a
     await create.getByTestId('team-name').fill(`Kiểm thử vai trò ${code}`);
     await create.getByTestId('team-code').fill(code);
     await create.getByTestId('modal-primary-action').click();
+    await expect(create.getByTestId('scope-creation-review')).toBeVisible();
+    await create.getByTestId('modal-primary-action').click();
     await expect(page).toHaveURL(new RegExp(`/teams/${code}$`));
     expect((await page.goto(`/teams/${code}/roles`)).status()).toBe(200);
     const selector = page.getByTestId('team-role-selector');

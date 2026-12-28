@@ -18,10 +18,12 @@ return new class extends Migration
             $table->timestamp('closed_at')->nullable();
             $table->timestamps();
 
-            $table->unique(
-                ['finance_scope_id', 'period_start', 'period_end'],
-                'team_settlement_batches_scope_period_unique',
-            );
+            if (! config('finmanage.fresh_period_schema_v2', false)) {
+                $table->unique(
+                    ['finance_scope_id', 'period_start', 'period_end'],
+                    'team_settlement_batches_scope_period_unique',
+                );
+            }
             $table->index(
                 ['finance_scope_id', 'status'],
                 'team_settlement_batches_scope_status_index',

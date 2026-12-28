@@ -18,6 +18,18 @@ class TeamCurrencyGuardTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_team_account_form_defaults_to_the_existing_team_currency(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'USD default', 'currency' => 'USD']);
+        $base = "/teams/{$team->code}/accounts";
+        $this->actingAs($owner)->post($base, ['name' => 'First USD', 'opening_balance' => '0', 'currency' => 'USD'])
+            ->assertSessionHasNoErrors();
+        $this->get($base)->assertOk()->assertInertia(fn (\Inertia\Testing\AssertableInertia $page) => $page
+            ->where('default_currency', 'USD'));
+    }
+
     public function test_currency_is_fixed_even_when_the_first_account_is_the_only_one(): void
     {
         $this->seed(PermissionSeeder::class);
@@ -31,7 +43,7 @@ class TeamCurrencyGuardTest extends TestCase
         $this->putJson("$base/{$account->id}", [...$data, 'currency' => 'USD'])
             ->assertUnprocessable()->assertJsonValidationErrors('currency');
         $this->assertSame('VND', $account->fresh()->currency);
-        $this->assertSame('VND', $team->fresh()->metadata['currency']);
+        $this->assertSame('VND', $team->fresh()->currency_code);
     }
 
     public function test_archived_accounts_still_determine_currency(): void
@@ -42,14 +54,20 @@ class TeamCurrencyGuardTest extends TestCase
         $archived = new Account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'name' => 'Archived', 'opening_balance' => '0', 'currency' => 'VND']);
         $archived->forceFill(['deleted_at' => now()])->save();
+        $team->update(['currency_code' => null]); // Legacy account determines the code.
 
         $this->actingAs($owner)->postJson("/teams/{$team->code}/accounts", [
             'name' => 'Wrong', 'opening_balance' => '0', 'currency' => 'USD',
         ])->assertUnprocessable()->assertJsonValidationErrors('currency');
+        $this->postJson("/teams/{$team->code}/accounts", [
+            'name' => 'Same', 'opening_balance' => '0', 'currency' => 'VND',
+        ])->assertUnprocessable()->assertJsonValidationErrors('currency');
+        $backfill = app(\App\Services\Scopes\ScopeCurrencyBackfill::class);
+        $backfill->apply($team, $owner, 'archived-team', $backfill->inspect($team));
         $this->post("/teams/{$team->code}/accounts", [
             'name' => 'Same', 'opening_balance' => '0', 'currency' => 'VND',
         ])->assertSessionHasNoErrors();
-        $this->assertSame('VND', $team->fresh()->metadata['currency']);
+        $this->assertSame('VND', $team->fresh()->currency_code);
         $this->assertDatabaseMissing('accounts', ['finance_scope_id' => $team->id, 'name' => 'Wrong']);
     }
 
@@ -57,7 +75,7 @@ class TeamCurrencyGuardTest extends TestCase
     {
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
-        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'USD']);
+        $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'USD', 'currency' => 'USD']);
         $base = "/teams/{$team->code}/accounts";
         $this->actingAs($owner)->post($base, ['name' => 'USD 1', 'opening_balance' => '0.01', 'currency' => 'USD'])
             ->assertSessionHasNoErrors();
@@ -67,7 +85,8 @@ class TeamCurrencyGuardTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('currency');
         $this->postJson($base, ['name' => 'Bad cents', 'opening_balance' => '0.001', 'currency' => 'USD'])
             ->assertUnprocessable()->assertJsonValidationErrors('opening_balance');
-        $this->assertSame('USD', $team->fresh()->metadata['currency']);
+        $this->assertSame('USD', $team->fresh()->currency_code);
+        $this->assertArrayNotHasKey('currency', $team->fresh()->metadata ?? []);
         $this->assertSame(2, Account::query()->where('finance_scope_id', $team->id)->count());
     }
 
@@ -76,8 +95,9 @@ class TeamCurrencyGuardTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Mixed']);
+        $team->update(['currency_code' => null]); // Legacy mixed ledger.
         foreach (['VND', 'USD'] as $currency) {
-            Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency]);
         }
         $this->actingAs($owner)->postJson("/teams/{$team->code}/accounts", [
@@ -92,14 +112,17 @@ class TeamCurrencyGuardTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Failed first account']);
+        $team->update(['currency_code' => null]); // Legacy Team without a canonical code.
         $base = "/teams/{$team->code}/accounts";
         $this->actingAs($owner)->postJson($base, [
             'name' => 'Invalid USD', 'opening_balance' => '0.001', 'currency' => 'USD',
-        ])->assertUnprocessable()->assertJsonValidationErrors('opening_balance');
+        ])->assertUnprocessable()->assertJsonValidationErrors('currency');
         $this->assertArrayNotHasKey('currency', $team->fresh()->metadata ?? []);
+        $backfill = app(\App\Services\Scopes\ScopeCurrencyBackfill::class);
+        $backfill->apply($team, $owner, 'empty-team', $backfill->inspect($team));
         $this->post($base, ['name' => 'Valid VND', 'opening_balance' => '0', 'currency' => 'VND'])
             ->assertSessionHasNoErrors();
-        $this->assertSame('VND', $team->fresh()->metadata['currency']);
+        $this->assertSame('VND', $team->fresh()->currency_code);
         $this->assertDatabaseMissing('accounts', ['finance_scope_id' => $team->id, 'name' => 'Invalid USD']);
     }
 
@@ -130,8 +153,9 @@ class TeamCurrencyGuardTest extends TestCase
         $this->seed(PermissionSeeder::class);
         $owner = User::factory()->create(['status' => 'active']);
         $team = app(TeamScopeService::class)->createTeam($owner, ['name' => 'Mixed expense']);
+        $team->update(['currency_code' => null]); // Legacy mixed ledger.
         foreach (['VND', 'USD'] as $currency) {
-            $account = Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
                 'name' => $currency, 'opening_balance' => '0', 'currency' => $currency, 'is_active' => true]);
             if ($currency === 'VND') {
                 $vnd = $account;

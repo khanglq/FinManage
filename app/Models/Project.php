@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\FinanceScopeType;
+use App\Models\Concerns\HasScopedDateAnchors;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -10,7 +11,12 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Project extends Model
 {
+    use HasScopedDateAnchors;
     use SoftDeletes;
+
+    protected function scopedDateFields(): array { return ['starts_at', 'ends_at']; }
+
+    protected function scopedDateEntityType(): string { return 'project'; }
 
     protected $fillable = [
         'finance_scope_id',

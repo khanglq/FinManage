@@ -48,6 +48,8 @@ test('project workspace creates scoped master data and a local-category transact
     await projectForm.locator('#project-starts-at').fill('2026-07-01');
     await projectForm.locator('#project-ends-at').fill('2026-12-31');
 
+    await projectForm.getByTestId('modal-primary-action').click();
+    await expect(projectForm.getByTestId('scope-creation-review')).toBeVisible();
     const createProjectResponse = waitForAction(page, '/projects', 'POST');
     await projectForm.getByTestId('modal-primary-action').click();
     await createProjectResponse;

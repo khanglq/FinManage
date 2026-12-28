@@ -13,14 +13,13 @@ const props = defineProps({
 const page = usePage();
 const { t } = useI18nText();
 const currency = computed(() => page.props.app?.currency || 'VND');
-const decimals = computed(() => page.props.app?.amount_decimals ?? 3);
 const visibleAccounts = computed(() => props.accounts.filter((account) => account.current_balance != null && account.currency === currency.value));
 const hasData = computed(() => visibleAccounts.value.length > 0);
 const series = computed(() => [{
     name: t('balance', 'Số dư'),
     data: visibleAccounts.value.map((account) => Number(account.current_balance)),
 }]);
-const money = (value) => formatMoney(value, currency.value, decimals.value);
+const money = (value) => formatMoney(value, currency.value, page.props.app?.language);
 const options = computed(() => ({
     color: ['#405189'],
     textStyle: { fontFamily: 'Inter, Segoe UI, sans-serif' },

@@ -21,12 +21,12 @@ class PersonalDashboardCurrencyTest extends TestCase
     {
         $user = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
-        $account = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
             'name' => 'VND', 'opening_balance' => '1000', 'currency' => 'VND']);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expenses', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Expense']);
         foreach (['100', '50'] as $amount) {
-            $transaction = Transaction::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+            $transaction = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
                 'account_id' => $account->id, 'sub_category_id' => $leaf->id, 'type' => 'expense',
                 'status' => 'settled', 'name' => 'Expense '.$amount, 'amount' => $amount, 'transaction_date' => '2026-11-30']);
         }
@@ -42,7 +42,7 @@ class PersonalDashboardCurrencyTest extends TestCase
     {
         $user = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
-        $account = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+        $account = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
             'name' => 'Unknown', 'opening_balance' => '500', 'currency' => null]);
         DB::table('accounts')->where('id', $account->id)->update(['currency' => null]);
         $this->actingAs($user)->get('/personal/finance')->assertOk()->assertInertia(fn (Assert $page) => $page
@@ -53,14 +53,15 @@ class PersonalDashboardCurrencyTest extends TestCase
     {
         $user = User::factory()->create();
         $scope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($user);
-        $vnd = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+        $vnd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
             'name' => 'VND', 'opening_balance' => '1000', 'currency' => 'VND']);
-        $usd = Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+        $scope->update(['currency_code' => null]); // Legacy mixed-currency data.
+        $usd = \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
             'name' => 'USD', 'opening_balance' => '20', 'currency' => 'USD']);
         $category = Category::create(['finance_scope_id' => $scope->id, 'name' => 'Expenses', 'type' => 'expense']);
         $leaf = SubCategory::create(['finance_scope_id' => $scope->id, 'category_id' => $category->id, 'name' => 'Expense']);
         foreach ([[$vnd, '100', 'settled'], [$usd, '5.25', 'settled'], [$usd, '40', 'pending']] as [$account, $amount, $status]) {
-            Transaction::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
+            \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $user->id, 'finance_scope_id' => $scope->id,
                 'account_id' => $account->id, 'sub_category_id' => $leaf->id, 'global_sub_category_id' => $leaf->id,
                 'type' => 'expense', 'status' => $status, 'name' => 'Expense', 'amount' => $amount,
                 'transaction_date' => '2026-11-30']);

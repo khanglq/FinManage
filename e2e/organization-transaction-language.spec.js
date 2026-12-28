@@ -10,7 +10,7 @@ test('organization upcoming income title follows selected language', async ({ pa
     expect((await page.goto('/organizations/default-organization/transactions?type=upcoming_income')).status()).toBe(200);
     await expect(page.getByRole('heading', { name: 'Upcoming income', exact: true }).first()).toBeVisible();
     await setLanguage(page, 'vi');
-    await expect(page.getByRole('heading', { name: 'Thu sắp tới', exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Thu dự kiến', exact: true }).first()).toBeVisible();
     await page.getByTestId('organization-transaction-add').click();
     await expect(page.locator('#organization-transaction-type')).toHaveValue('upcoming_income');
     const accountOptions = page.locator('#organization-transaction-account option');

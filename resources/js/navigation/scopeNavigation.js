@@ -96,9 +96,10 @@ export function getNavigationForScope(page) {
                     { key: 'personal-budgets', labelKey: 'personal_budgets', href: '/personal/finance/budgets', icon: ClipboardList },
                     { key: 'personal-goals', labelKey: 'personal_goals', href: '/personal/finance/goals', icon: Goal },
                     { key: 'personal-calendar', labelKey: 'personal_calendar_upcoming', href: '/personal/finance/calendar', icon: CalendarDays },
-                    { key: 'personal-reports', labelKey: 'personal_reports', href: '/personal/finance/reports', icon: BarChart3 },
+                    { key: 'personal-reports', labelKey: 'personal_reports', href: '/personal/finance/reports/hub', activePrefix: '/personal/finance/reports', icon: BarChart3 },
                     { key: 'personal-team-payments', labelKey: 'personal_team_payments', href: '/personal/finance/team-payments', icon: Scale, visible: false },
                     { key: 'personal-contributions', labelKey: 'personal_team_contributions', href: '/personal/finance/contributions', icon: HandCoins },
+                    { key: 'personal-finance-settings', labelKey: 'personal_finance_settings', href: '/personal/finance/settings', icon: Settings },
                 ],
             },
             {
@@ -126,6 +127,7 @@ export function getNavigationForScope(page) {
                 labelKey: 'organization_workspace',
                 items: [
                     { key: 'organization-overview', labelKey: 'organization_overview', href: organizationHref(page), icon: Building2, exact: true, permission: 'projects.view' },
+                    { key: 'organization-profile', labelKey: 'organization_profile', href: organizationHref(page, '/profile'), icon: Building2, exact: true },
                     { key: 'organization-projects', labelKey: 'organization_projects', href: organizationHref(page, '/projects'), icon: FolderKanban, exact: true, permission: 'projects.view' },
                     { key: 'organization-transactions', labelKey: 'organization_transactions', href: organizationHref(page, '/transactions'), icon: ReceiptText, exact: true, permission: 'transactions.view', visible: Boolean(page.props.organizationTransactionsEnabled) },
                     { key: 'organization-accounts', labelKey: 'organization_accounts', href: organizationHref(page, '/accounts'), icon: WalletCards, exact: true, permission: 'accounts.view' },
@@ -143,7 +145,7 @@ export function getNavigationForScope(page) {
                     { key: 'organization-rollup-report', labelKey: 'organization_rollup_report', href: organizationHref(page, '/roll-up-report'), icon: BarChart3, exact: true, permission: 'reports.rollup.view' },
                     { key: 'organization-members', labelKey: 'organization_members', href: organizationHref(page, '/members'), icon: Users, exact: true, visible: scope.writable !== false && (capabilities.has('organizations.members.manage') || capabilities.has('organizations.invitations.manage')) },
                     { key: 'organization-roles', labelKey: 'organization_roles', href: organizationHref(page, '/roles'), icon: ShieldCheck, exact: true, permission: 'organizations.roles.manage', visible: scope.writable !== false },
-                    { key: 'organization-settings', labelKey: 'organization_settings', href: organizationHref(page, '/settings'), icon: Settings, exact: true, visible: Boolean(scope.isOwner) },
+                    { key: 'organization-settings', labelKey: 'organization_settings', href: organizationHref(page, '/settings'), icon: Settings, exact: true, visible: Boolean(scope.isOwner || scope.timezoneChangeAvailable) },
                 ],
             },
             adminGroup(),
@@ -163,7 +165,7 @@ export function getNavigationForScope(page) {
                     { key: 'project-categories', labelKey: 'project_categories_menu', href: projectHref(page, '/categories'), icon: FolderTree, permission: 'categories.view' },
                     { key: 'project-budgets', labelKey: 'project_budgets_menu', href: projectHref(page, '/budgets'), icon: ClipboardList, permission: 'budgets.view' },
                     { key: 'project-goals', labelKey: 'project_goals_menu', href: projectHref(page, '/goals'), icon: Goal, permission: 'goals.view' },
-                    { key: 'project-reports', labelKey: 'project_reports_menu', href: projectHref(page, '/reports'), icon: BarChart3, permission: 'reports.categories.view' },
+                    { key: 'project-reports', labelKey: 'project_reports_menu', href: projectHref(page, '/reports/hub'), activePrefix: projectHref(page, '/reports'), icon: BarChart3, permission: 'reports.categories.view' },
                     { key: 'project-mapping-status', labelKey: 'project_mapping_status', href: projectHref(page, '/mapping-status'), icon: Tags, permission: 'reports.categories.view' },
                     { key: 'project-members', labelKey: 'project_members_menu', href: projectHref(page, '/members'), icon: Users, permission: 'projects.members.manage' },
                     { key: 'project-roles', labelKey: 'project_roles_menu', href: projectHref(page, '/roles'), icon: ShieldCheck, permission: 'projects.roles.manage' },
@@ -196,8 +198,8 @@ export function getNavigationForScope(page) {
                     { key: 'team-settlements', labelKey: 'team_settlements', href: teamHref(scope, '/settlements'), icon: Scale, permission: 'teams.settlements.view' },
                     { key: 'team-members', labelKey: 'team_members', href: teamHref(scope, '/members'), icon: Users, permission: 'teams.members.manage' },
                     { key: 'team-roles', labelKey: 'team_roles', href: teamHref(scope, '/roles'), icon: ShieldCheck, permission: 'teams.members.manage' },
-                    { key: 'team-reports', labelKey: 'team_reports', href: teamHref(scope, '/reports'), icon: BarChart3, permission: 'reports.view' },
-                    { key: 'team-settings', labelKey: 'team_settings', href: teamHref(scope, '/settings'), icon: Settings, permission: 'teams.contributions.settings.manage' },
+                    { key: 'team-reports', labelKey: 'team_reports', href: teamHref(scope, '/reports/hub'), activePrefix: teamHref(scope, '/reports'), icon: BarChart3, permission: 'reports.view' },
+                    { key: 'team-settings', labelKey: 'team_settings', href: teamHref(scope, '/settings'), icon: Settings, visible: capabilities.has('teams.contributions.settings.manage') || Boolean(scope.timezoneChangeAvailable || scope.isOwner) },
                 ],
             },
             {
@@ -257,6 +259,7 @@ export function getQuickActionsForScope(page) {
     }
 
     if (scope.kind === 'team') {
+        if (scope.writable === false) return [];
         return [
             { key: 'team-income', href: teamHref(scope, '/transactions?create=income'), icon: ReceiptText, titleKey: 'add_income', fallback: 'Add income', permissions: ['transactions.view', 'transactions.create'] },
             { key: 'team-transaction', href: teamHref(scope, '/transactions?create=expense'), icon: ReceiptText, titleKey: 'add_expense', fallback: 'Add expense', permissions: ['transactions.view', 'transactions.create'] },

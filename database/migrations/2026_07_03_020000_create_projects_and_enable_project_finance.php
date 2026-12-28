@@ -10,6 +10,13 @@ return new class extends Migration
     public function up(): void
     {
         $this->preflight();
+        if (config('finmanage.fresh_period_schema_v2', false)) {
+            foreach (['users', 'accounts', 'transactions', 'categories', 'sub_categories', 'budgets', 'goals'] as $table) {
+                if (Schema::hasTable($table) && DB::table($table)->exists()) {
+                    throw new RuntimeException("Fresh period schema mode requires an empty {$table} table.");
+                }
+            }
+        }
         $this->createProjects();
         $this->addBusinessContextColumns();
         $this->backfillCategoryDimensions();
@@ -198,7 +205,9 @@ return new class extends Migration
         Schema::table('budgets', function (Blueprint $table): void {
             $table->dropUnique(['sub_category_id', 'period_start']);
             $table->index(['project_id', 'period_start'], 'budgets_project_period_index');
-            $table->unique(['period_start', 'scope_key'], 'budgets_period_scope_key_unique');
+            if (! config('finmanage.fresh_period_schema_v2', false)) {
+                $table->unique(['period_start', 'scope_key'], 'budgets_period_scope_key_unique');
+            }
         });
 
         Schema::table('goals', function (Blueprint $table): void {
@@ -231,8 +240,10 @@ return new class extends Migration
             $table->dropIndex('goals_project_status_index');
         });
 
-        Schema::table('budgets', function (Blueprint $table): void {
-            $table->dropUnique('budgets_period_scope_key_unique');
+        $hasLegacyBudgetIndex = collect(Schema::getIndexes('budgets'))
+            ->contains(fn (array $index): bool => $index['name'] === 'budgets_period_scope_key_unique');
+        Schema::table('budgets', function (Blueprint $table) use ($hasLegacyBudgetIndex): void {
+            if ($hasLegacyBudgetIndex) $table->dropUnique('budgets_period_scope_key_unique');
             $table->dropIndex('budgets_project_period_index');
             $table->unique(['sub_category_id', 'period_start']);
         });

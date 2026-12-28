@@ -2,7 +2,7 @@
 import { useQuickCreate } from '../../composables/useQuickCreate';
 import { computed, ref } from 'vue';
 import { useProjectWritable } from '../../composables/useProjectWritable';
-import { router, useForm } from '@inertiajs/vue3';
+import { router, useForm, usePage } from '@inertiajs/vue3';
 import { Pencil, Plus, Trash2, WalletCards } from '@lucide/vue';
 import AuthenticatedLayout from '../../Layouts/AuthenticatedLayout.vue';
 import ProjectReadOnlyNotice from '../../Components/Projects/ProjectReadOnlyNotice.vue';
@@ -28,6 +28,7 @@ const props = defineProps({
     balance_total: { type: Object, default: null },
 });
 const { t } = useI18nText();
+const page = usePage();
 const { can } = usePermissions();
 const editingId = ref(null);
 const showFormModal = ref(false);
@@ -37,7 +38,7 @@ const form = useForm({
     account_number: '',
     opening_balance: '0.000',
     type: 'cash',
-    currency: 'VND',
+    currency: page.props.activeScope?.currency || '',
     description: '',
     is_active: true,
 });
@@ -94,7 +95,7 @@ function edit(account) {
     form.account_number = account.account_number || '';
     form.opening_balance = account.opening_balance || '0.000';
     form.type = account.type || 'cash';
-    form.currency = account.currency || 'VND';
+    form.currency = account.currency || '';
     form.description = account.description || '';
     form.is_active = account.is_active;
     form.clearErrors();
@@ -211,7 +212,7 @@ useQuickCreate('create', ['1'], () => { if (projectWritable.value && can('accoun
             <FormField id="project-account-number" :label="t('account_number', 'Số tài khoản')" :error="form.errors.account_number">
                 <input id="project-account-number" v-model="form.account_number" class="form-control" :placeholder="t('account_number', 'Số tài khoản')">
             </FormField>
-            <FormField id="project-account-opening-balance" :label="t('opening_balance', 'Số dư đầu kỳ')" :error="form.errors.opening_balance" required>
+            <FormField id="project-account-opening-balance" :label="`${t('opening_balance', 'Số dư đầu kỳ')}`" :error="form.errors.opening_balance" required>
                 <input id="project-account-opening-balance" v-model="form.opening_balance" class="form-control" type="number" step="0.001">
             </FormField>
             <div class="row g-3">
@@ -221,9 +222,8 @@ useQuickCreate('create', ['1'], () => { if (projectWritable.value && can('accoun
                     </FormField>
                 </div>
                 <div class="col-md-5">
-                    <FormField id="project-account-currency" :label="t('currency', 'Tiền tệ')" :error="form.errors.currency">
-                        <input id="project-account-currency" v-model="form.currency" class="form-control text-uppercase" maxlength="3" placeholder="VND">
-                    </FormField>
+                    <div class="form-text" data-testid="account-currency">{{ t('currency') }} <strong>{{ form.currency || t('currency_unknown') }}</strong></div>
+                    <p v-if="form.errors.currency" class="text-danger mb-0" role="alert">{{ form.errors.currency }}</p>
                 </div>
             </div>
             <FormField id="project-account-description" :label="t('notes', 'Ghi chú')" :error="form.errors.description">

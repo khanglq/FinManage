@@ -28,7 +28,7 @@ class ProjectTransactionQuery
             ->forProject($project)
             ->withTrashed()
             ->with(['account', 'subCategory.category'])
-            ->orderBy('transaction_date')
+            ->orderByEffectiveDate()
             ->orderBy('id');
 
         $this->applyCategoryScope($query, $allowedSubCategoryIds);

@@ -49,6 +49,10 @@ if (($profile !== null && ! is_int($receiptMaxFileKib))
 }
 
 return [
+    'business_timezone_default' => env('FINMANAGE_DEFAULT_BUSINESS_TIMEZONE', 'Asia/Ho_Chi_Minh'),
+    'timezone_change_enabled' => env('FINMANAGE_TIMEZONE_CHANGE_ENABLED', false),
+    'currency_change_enabled' => env('FINMANAGE_CURRENCY_CHANGE_ENABLED', false),
+    'fresh_period_schema_v2' => env('FINMANAGE_FRESH_PERIOD_SCHEMA_V2', false),
     'vite_build_directory' => env('FINMANAGE_VITE_BUILD_DIRECTORY', 'build'),
     'currency' => env('APPCONFIG_DEFAULT_CURRENCY', 'VND'),
     'amount_decimals' => (int) env('APPCONFIG_CURRENCY_DECIMALS', 3),
@@ -74,6 +78,7 @@ return [
         ...$identityRates,
     ],
     'organization_lifecycle_enabled' => (bool) env('FINMANAGE_ORGANIZATION_LIFECYCLE_ENABLED', true),
+    'team_lifecycle_enabled' => (bool) env('FINMANAGE_TEAM_LIFECYCLE_ENABLED', false),
     'mail' => [
         'owner_name' => env('FINMANAGE_MAIL_OWNER_NAME', 'FinManage'),
         'owner_email' => env('FINMANAGE_MAIL_OWNER_EMAIL'),

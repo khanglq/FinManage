@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Teams;
 
 use App\Http\Controllers\Controller;
+use App\Contracts\Auth\PermissionProvider;
 use App\Http\Requests\Teams\UpdateTeamContributionSettingRequest;
 use App\Finance\FinanceContext;
 use App\Models\Account;
@@ -19,10 +20,28 @@ class TeamContributionSettingController extends Controller
 {
     public function index(Request $request, FinanceScope $team, TeamContributionSettingService $settings): Response
     {
+        $lifecycleService = app(\App\Services\Teams\TeamLifecycleService::class);
+        $isOwner = config('finmanage.team_lifecycle_enabled', false)
+            && (int) $team->owner_user_id === (int) $request->user()->id
+            && $request->user()->status === 'active';
+        $lifecycle = $isOwner ? ['canManage' => true, 'version' => $lifecycleService->version($team),
+            'blockers' => $team->status === 'active' ? $lifecycleService->blockers($team) : []]
+            : ['canManage' => false, 'version' => null, 'blockers' => []];
+        $canManage = app(PermissionProvider::class)->canInScope($request->user(), $team, 'teams.contributions.settings.manage');
+        if (! $canManage) {
+            if (! $isOwner) app(\App\Services\Scopes\TimezoneChangePreview::class)->assertAuthorized($team, $request->user());
+
+            return Inertia::render('Teams/Settings', [
+                'team' => $team->only(['id', 'name', 'code', 'status']),
+                'settings' => [], 'accounts' => [], 'subCategories' => [], 'canManageContributions' => false, 'lifecycle' => $lifecycle,
+            ]);
+        }
         $allowedIds = app(CategoryScopeService::class)->forUser($request->user(), FinanceContext::team($team))->allowedSubCategoryIds();
         $current = $settings->settingsFor($team);
 
         return Inertia::render('Teams/Settings', [
+            'canManageContributions' => true,
+            'lifecycle' => $lifecycle,
             'team' => $team->only(['id', 'name', 'code', 'status']),
             'settings' => [
                 'default_contribution_account_id' => $current?->default_contribution_account_id,

@@ -66,7 +66,14 @@ final class OrganizationInvitationService
 
     public function accept(string $token, User $user): FinanceScopeInvitation
     {
-        $invitation = $this->resolve($token);
+        $invitation = app(InvitationTokenLookup::class)->find($token);
+        if (! $invitation || ! in_array($invitation->status, ['pending', 'accepted'], true)
+            || $invitation->financeScope->type !== FinanceScopeType::Organization) {
+            throw new AuthorizationException(__('lang.invitation_invalid'));
+        }
+        if ($invitation->expires_at->lessThanOrEqualTo(now())) {
+            throw new AuthorizationException(__('lang.invitation_expired_message'));
+        }
         $this->authorizeInvitee($invitation, $user);
 
         return DB::transaction(function () use ($invitation, $user, $token): FinanceScopeInvitation {
@@ -75,7 +82,22 @@ final class OrganizationInvitationService
             $invitation = FinanceScopeInvitation::query()->lockForUpdate()->findOrFail($invitation->id);
             $user = User::query()->lockForUpdate()->findOrFail($user->id);
             $this->authorizeInvitee($invitation, $user);
-            if ($invitation->status !== 'pending' || ! Hash::check($token, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
+            if (! Hash::check($token, $invitation->token_hash) || $invitation->expires_at->lessThanOrEqualTo(now())) {
+                throw new AuthorizationException(__('lang.invitation_invalid'));
+            }
+            if ($invitation->status === 'accepted') {
+                $acceptedByUser = DB::table('finance_scope_access_audits')->where('finance_scope_id', $scope->id)
+                    ->where('invitation_id', $invitation->id)->where('target_user_id', $user->id)
+                    ->where('action', 'invitation.accepted')->exists();
+                $activeMember = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)
+                    ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
+                if (! $acceptedByUser || ! $activeMember) {
+                    throw new AuthorizationException(__('lang.invitation_invalid'));
+                }
+
+                return $invitation;
+            }
+            if ($invitation->status !== 'pending') {
                 throw new AuthorizationException(__('lang.invitation_invalid'));
             }
             $role = Role::query()->where('finance_scope_id', $scope->id)->where('name', $invitation->role_key)
@@ -86,6 +108,9 @@ final class OrganizationInvitationService
             $membership = FinanceScopeMember::query()->where('finance_scope_id', $scope->id)->where('user_id', $user->id)->lockForUpdate()->first();
             if ($membership?->status === 'active') {
                 throw ValidationException::withMessages(['invitation' => __('lang.invitation_already_organization_member')]);
+            }
+            if ($user->email_verified_at === null) {
+                $user->forceFill(['email_verified_at' => now()])->save();
             }
             $claimed = FinanceScopeInvitation::query()->whereKey($invitation->id)->where('status', 'pending')
                 ->where('token_hash', $invitation->token_hash)->where('expires_at', '>', now())
@@ -185,10 +210,10 @@ final class OrganizationInvitationService
 
     private function authorizeInvitee(FinanceScopeInvitation $invitation, User $user): void
     {
-        if ($user->trashed() || $user->status !== 'active' || $user->email_verified_at === null) {
+        if ($user->trashed() || $user->status !== 'active') {
             throw new AuthorizationException(__('lang.invitation_account_inactive'));
         }
-        if (Str::lower($user->email) !== Str::lower($invitation->email)) {
+        if (Str::lower(trim($user->email)) !== Str::lower(trim($invitation->email))) {
             throw new AuthorizationException(__('lang.invitation_wrong_email'));
         }
     }

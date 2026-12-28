@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue';
+import axios from 'axios';
 import { router, useForm } from '@inertiajs/vue3';
 import { Link2, Plus, Trash2 } from '@lucide/vue';
 import AuthenticatedLayout from '../../Layouts/AuthenticatedLayout.vue';
@@ -27,6 +28,8 @@ const form = useForm({
     target_sub_category_id: '',
     effective_from: '',
     effective_to: '',
+    date_resolutions: {},
+    scope_settings_version: props.organization.settings_version,
     reason: '',
 });
 const rememberFormFocus = useDirtyForm(form);
@@ -41,11 +44,46 @@ const targetOptions = computed(() => props.target_sub_categories.map((item) => (
 const organizationRoutes = computed(() => props.organization.routes || {
     category_mappings: '/organizations/default-organization/category-mappings',
 });
+const dateChoices = ref({});
+function resetDateChoice(field) {
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    dateChoices.value = { ...dateChoices.value, [field]: { time: '00:00', candidates: [], message: '', loading: false } };
+}
+for (const field of ['effective_from', 'effective_to']) resetDateChoice(field);
+async function findDateChoices(field) {
+    const state = dateChoices.value[field];
+    const date = form[field];
+    const time = state.time.length === 5 ? `${state.time}:00` : state.time;
+    if (!date || !time) return;
+    const { [field]: ignored, ...remaining } = form.date_resolutions;
+    form.date_resolutions = remaining;
+    state.loading = true; state.message = ''; state.candidates = [];
+    try {
+        const { data } = await axios.get(`${organizationRoutes.value.category_mappings}/date-resolution`, {
+            params: { date, time, scope_settings_version: form.scope_settings_version },
+        });
+        if (dateChoices.value[field] !== state || form[field] !== date || state.time !== time.slice(0, 5)) return;
+        if (!data.date_exists) state.message = t('scope_date_choice_skipped_date');
+        else if (data.midnight_candidates.length === 1) state.message = t('scope_date_choice_not_needed');
+        else if (!data.candidates.length) state.message = t('scope_date_choice_no_time');
+        else { state.candidates = data.candidates; state.message = t(data.midnight_candidates.length ? 'scope_date_choice_repeated' : 'scope_date_choice_missing'); }
+    } catch (error) {
+        state.message = error.response?.data?.errors?.scope_settings_version?.[0] || error.response?.data?.errors?.time?.[0] || t('scope_date_choice_failed');
+    } finally { state.loading = false; }
+}
+function selectDateChoice(field, offset) {
+    form.date_resolutions = { ...form.date_resolutions, [field]: { time: `${dateChoices.value[field].time}:00`, offset_seconds: Number(offset) } };
+}
+function offsetLabel(seconds) {
+    const sign = seconds < 0 ? '−' : '+'; const value = Math.abs(seconds);
+    return `UTC${sign}${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor(value % 3600 / 60)).padStart(2, '0')}`;
+}
 
 function submit() {
     form.post(organizationRoutes.value.category_mappings, {
         preserveScroll: true,
-        onSuccess: () => form.reset(),
+        onSuccess: () => { form.reset(); for (const field of ['effective_from', 'effective_to']) resetDateChoice(field); },
     });
 }
 
@@ -70,6 +108,7 @@ function deleteMapping() {
             <div class="col-xl-4">
                 <ContentCard :title="t('create_category_mapping', 'Create mapping')">
                     <form class="d-grid gap-3" data-testid="organization-category-mapping-form" @focusin="rememberFormFocus" @submit.prevent="submit">
+                        <div v-if="form.errors.scope_settings_version" class="alert alert-warning" role="alert">{{ form.errors.scope_settings_version }}</div>
                         <FormField id="mapping-source-sub-category" :label="t('source_sub_category', 'Source sub-category')" :error="form.errors.source_sub_category_id" required>
                             <AppSelect id="mapping-source-sub-category" v-model="form.source_sub_category_id" :options="sourceOptions" searchable testid="mapping-source-sub-category-select" />
                         </FormField>
@@ -82,14 +121,17 @@ function deleteMapping() {
                         <div class="row g-3">
                             <div class="col-md-6">
                                 <FormField id="mapping-effective-from" :label="t('effective_from', 'Effective from')" :error="form.errors.effective_from">
-                                    <input id="mapping-effective-from" v-model="form.effective_from" class="form-control" type="date" data-testid="mapping-effective-from">
+                                    <input id="mapping-effective-from" v-model="form.effective_from" class="form-control" type="date" data-testid="mapping-effective-from" @input="resetDateChoice('effective_from')">
                                 </FormField>
                             </div>
                             <div class="col-md-6">
                                 <FormField id="mapping-effective-to" :label="t('effective_to', 'Effective to')" :error="form.errors.effective_to">
-                                    <input id="mapping-effective-to" v-model="form.effective_to" class="form-control" type="date" data-testid="mapping-effective-to">
+                                    <input id="mapping-effective-to" v-model="form.effective_to" class="form-control" type="date" data-testid="mapping-effective-to" @input="resetDateChoice('effective_to')">
                                 </FormField>
                             </div>
+                        </div>
+                        <div v-for="field in ['effective_from', 'effective_to']" :key="field">
+
                         </div>
                         <button class="btn btn-primary d-inline-flex align-items-center justify-content-center gap-2" type="submit" :disabled="form.processing" data-testid="mapping-submit">
                             <Plus :size="16" /> {{ t('save_mapping', 'Save mapping') }}

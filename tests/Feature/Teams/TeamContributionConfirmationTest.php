@@ -36,6 +36,301 @@ class TeamContributionConfirmationTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_changing_role_cannot_remove_the_only_independent_contribution_reviewer(): void
+    {
+        [$team, $owner, $member, $operation] = $this->pendingContribution();
+        $teamLeg = Transaction::findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::TeamInflow));
+        $categoryId = SubCategory::findOrFail($teamLeg->sub_category_id)->category_id;
+        $roles = app(TeamScopeService::class);
+        $reviewRole = $roles->roleForKey($team, 'team-admin');
+        $memberRole = $roles->roleForKey($team, 'team-member');
+        app(\App\Contracts\Auth\PermissionProvider::class)->replaceRole($member, $team, $reviewRole->id);
+        RoleCategoryPermission::firstOrCreate(['role_id' => $reviewRole->id, 'category_id' => $categoryId]);
+        // The Team owner is the contributor in this scenario and cannot review their own operation.
+        DB::table('team_contributions')->where('finance_operation_id', $operation->id)->update(['contributor_user_id' => $owner->id]);
+        $membership = FinanceScopeMember::where('finance_scope_id', $team->id)->where('user_id', $member->id)->firstOrFail();
+        $service = app(\App\Services\Teams\TeamMemberRoleService::class);
+        $version = $service->version($team, $membership);
+
+        try {
+            $service->change($owner, $team, $member, $reviewRole->id, $memberRole->id, $version);
+            $this->fail('The pending contribution must keep an independent reviewer.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('member', $exception->errors());
+        }
+        $this->assertSame([$reviewRole->id], app(\App\Contracts\Auth\PermissionProvider::class)->roleIdsForUserInScope($member->fresh(), $team));
+        $this->assertSame(FinanceOperationStatus::PendingConfirmation, $operation->fresh()->status);
+    }
+
+    public function test_changing_role_cannot_remove_the_only_independent_payment_reviewer(): void
+    {
+        [$team, $owner, $member, $existing] = $this->pendingContribution();
+        $teamLeg = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::TeamInflow));
+        $teams = app(TeamScopeService::class);
+        $reviewRole = $teams->roleForKey($team, 'team-admin');
+        $memberRole = $teams->roleForKey($team, 'team-member');
+        app(\App\Contracts\Auth\PermissionProvider::class)->replaceRole($member, $team, $reviewRole->id);
+        $personalScope = app(PersonalFinanceScopeService::class)->getOrCreateForUser($owner);
+        $personalAccount = $this->account($personalScope, $owner);
+        $personalExpense = $this->subCategory($personalScope, 'expense');
+        $expenseLeaf = $this->subCategory($team, 'expense');
+        $expense = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            'account_id' => $teamLeg->account_id, 'sub_category_id' => $expenseLeaf->id, 'type' => 'expense',
+            'status' => 'settled', 'name' => 'Owner debt', 'amount' => '100', 'transaction_date' => '2026-07-01']);
+        $batch = TeamSettlementBatch::create(['finance_scope_id' => $team->id, 'period_start' => '2026-07-01',
+            'period_end' => '2026-07-31', 'currency' => 'VND', 'status' => 'closed', 'closed_by_user_id' => $owner->id, 'closed_at' => now()]);
+        $debt = TeamMemberSettlement::create(['batch_id' => $batch->id, 'finance_scope_id' => $team->id,
+            'member_user_id' => $owner->id, 'amount_due' => '100', 'amount_paid' => '0', 'status' => 'open']);
+        TeamTransactionSplit::create(['transaction_id' => $expense->id, 'finance_scope_id' => $team->id,
+            'member_user_id' => $owner->id, 'team_member_settlement_id' => $debt->id,
+            'created_by_user_id' => $owner->id, 'amount' => '100', 'status' => 'included']);
+        $payment = app(TeamSettlementPaymentService::class)->submitPayment($debt, '20', $owner, [
+            'idempotency_key' => (string) Str::uuid(), 'team_account_id' => $teamLeg->account_id,
+            'team_sub_category_id' => $teamLeg->sub_category_id, 'personal_account_id' => $personalAccount->id,
+            'personal_sub_category_id' => $personalExpense->id, 'paid_at' => '2026-08-02',
+            'scope_settings_version' => 0, 'linked_settings_version' => 0,
+        ]);
+        $membership = FinanceScopeMember::where('finance_scope_id', $team->id)->where('user_id', $member->id)->firstOrFail();
+        $service = app(\App\Services\Teams\TeamMemberRoleService::class);
+        try {
+            $service->change($owner, $team, $member, $reviewRole->id, $memberRole->id, $service->version($team, $membership));
+            $this->fail('The pending payment must keep an independent reviewer.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('member', $exception->errors());
+        }
+        $this->assertSame([$reviewRole->id], app(\App\Contracts\Auth\PermissionProvider::class)->roleIdsForUserInScope($member->fresh(), $team));
+        $this->assertSame('pending_confirmation', $payment->fresh()->status);
+    }
+
+    public function test_contribution_review_accepts_proven_personal_conversion_and_rejects_tampering(): void
+    {
+        [$team, $owner, , $operation] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::PersonalOutflow));
+        $before = ['amount' => (string) $personal->amount, 'currency_snapshot' => 'VND'];
+        $after = ['amount' => '4.000', 'currency_snapshot' => 'USD'];
+        $run = DB::table('migration_runs')->insertGetId([
+            'run_key' => (string) Str::uuid(), 'run_type' => 'currency_change', 'status' => 'published',
+            'rule_version' => 'currency-1', 'scope_id' => $personal->finance_scope_id,
+            'options' => json_encode(['from' => 'VND', 'to' => 'USD', 'rate' => '0.04']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('migration_items')->insert([
+            'migration_run_id' => $run, 'source_table' => 'transactions', 'source_key' => (string) $personal->id,
+            'target_table' => 'transactions', 'target_key' => (string) $personal->id,
+            'target_scope_key' => (string) $personal->finance_scope_id, 'rule_version' => 'currency-1',
+            'source_fingerprint' => app(\App\Services\Scopes\CurrencyAuditFingerprint::class)->for($before),
+            'before_data' => json_encode($before), 'after_data' => json_encode($after),
+            'status' => 'applied', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('transactions')->where('id', $personal->id)->update($after);
+        DB::table('finance_scopes')->where('id', $personal->finance_scope_id)->update(['currency_code' => 'USD']);
+        DB::table('accounts')->where('id', $personal->account_id)->update(['currency' => 'USD']);
+        $service = app(TeamContributionService::class);
+        DB::table('transactions')->where('id', $personal->id)->update(['amount' => '5']);
+        try {
+            $service->confirm($owner, $team, $operation);
+            $this->fail('A changed Personal amount must not pass the audit proof.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('operation', $exception->errors());
+        }
+        $this->assertSame(FinanceOperationStatus::PendingConfirmation, $operation->fresh()->status);
+        DB::table('transactions')->where('id', $personal->id)->update(['amount' => '4']);
+        $this->assertSame(FinanceOperationStatus::Confirmed, $service->confirm($owner, $team, $operation)->status);
+        $this->assertSame(FinanceOperationStatus::Confirmed, $service->confirm($owner, $team, $operation)->status);
+        $this->assertSame('4.000', $personal->fresh()->amount);
+    }
+
+    public function test_personal_contribution_checks_both_scope_versions_for_new_intents_only(): void
+    {
+        [$team, , $member, $existing] = $this->pendingContribution();
+        $transaction = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
+        $personalId = $transaction->finance_scope_id;
+        $input = ['idempotency_key' => (string) Str::uuid(), 'personal_account_id' => $transaction->account_id,
+            'personal_sub_category_id' => $transaction->sub_category_id, 'amount' => '50', 'contributed_at' => '2026-07-06',
+            'scope_settings_version' => 0, 'team_settings_version' => 0];
+        $service = app(TeamContributionService::class);
+        $first = $service->submitFromPersonal($member, $team, $input);
+        foreach ([$personalId, $team->id] as $scopeId) {
+            DB::table('finance_scopes')->where('id', $scopeId)->update(['settings_version' => 1]);
+            $this->assertSame($first->id, $service->submitFromPersonal($member, $team->fresh(), $input)->id);
+            try {
+                $service->submitFromPersonal($member, $team->fresh(), [...$input, 'idempotency_key' => (string) Str::uuid()]);
+                $this->fail('A stale linked scope must prevent new contributions.');
+            } catch (ValidationException $error) {
+                $this->assertArrayHasKey('scope_settings_version', $error->errors());
+            }
+            $input['scope_settings_version'] = $scopeId === $personalId ? 1 : $input['scope_settings_version'];
+        }
+        $this->actingAs($member)->get('/personal/finance/contributions')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('teams.0.settings_version', 1));
+        $this->actingAs($member)->postJson('/personal/finance/contributions', [
+            ...$input, 'idempotency_key' => (string) Str::uuid(), 'team_id' => $team->id,
+        ])->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $service->submitFromPersonal($member, $team->fresh(), [...$input, 'idempotency_key' => (string) Str::uuid(), 'team_settings_version' => 1]);
+        $this->assertDatabaseCount('finance_operations', 3);
+    }
+
+    public function test_settlement_payment_checks_both_scope_versions_but_replays(): void
+    {
+        [$team, $owner, $member, $existing] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
+        $teamLeg = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::TeamInflow));
+        $expenseLeaf = $this->subCategory($team, 'expense');
+        $expense = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+            'account_id' => $teamLeg->account_id, 'sub_category_id' => $expenseLeaf->id, 'type' => 'expense',
+            'status' => 'settled', 'name' => 'Debt', 'amount' => '100', 'transaction_date' => '2026-07-01']);
+        $batch = TeamSettlementBatch::create(['finance_scope_id' => $team->id, 'period_start' => '2026-07-01',
+            'period_end' => '2026-07-31', 'currency' => 'VND', 'status' => 'closed', 'closed_by_user_id' => $owner->id, 'closed_at' => now()]);
+        $debt = TeamMemberSettlement::create(['batch_id' => $batch->id, 'finance_scope_id' => $team->id,
+            'member_user_id' => $member->id, 'amount_due' => '100', 'amount_paid' => '0', 'status' => 'open']);
+        TeamTransactionSplit::create(['transaction_id' => $expense->id, 'finance_scope_id' => $team->id,
+            'member_user_id' => $member->id, 'team_member_settlement_id' => $debt->id,
+            'created_by_user_id' => $owner->id, 'amount' => '100', 'status' => 'included']);
+        $input = ['idempotency_key' => (string) Str::uuid(), 'team_account_id' => $teamLeg->account_id,
+            'team_sub_category_id' => $teamLeg->sub_category_id, 'personal_account_id' => $personal->account_id,
+            'personal_sub_category_id' => $personal->sub_category_id, 'paid_at' => '2026-08-02',
+            'scope_settings_version' => 0, 'linked_settings_version' => 0];
+        $service = app(TeamSettlementPaymentService::class);
+        $first = $service->submitPayment($debt, '20', $member, $input);
+        foreach ([$team->id, $personal->finance_scope_id] as $scopeId) {
+            DB::table('finance_scopes')->where('id', $scopeId)->update(['settings_version' => 1]);
+            $this->assertSame($first->id, $service->submitPayment($debt, '20', $member, $input)->id);
+            try {
+                $service->submitPayment($debt, '20', $member, [...$input, 'idempotency_key' => (string) Str::uuid()]);
+                $this->fail('A stale linked scope must prevent new payments.');
+            } catch (ValidationException $error) {
+                $this->assertArrayHasKey('scope_settings_version', $error->errors());
+            }
+            $input['scope_settings_version'] = 1;
+        }
+        $this->actingAs($member)->postJson("/teams/{$team->code}/settlements/{$debt->id}/payments", [
+            ...$input, 'idempotency_key' => (string) Str::uuid(), 'amount' => '20',
+        ])->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $personalInput = [
+            'idempotency_key' => (string) Str::uuid(), 'amount' => '20', 'personal_account_id' => $personal->account_id,
+            'personal_sub_category_id' => $personal->sub_category_id, 'paid_at' => '2026-08-02',
+            'scope_settings_version' => 1, 'linked_settings_version' => 0,
+        ];
+        $this->actingAs($member)->postJson("/personal/finance/team-payments/{$debt->id}/payments", $personalInput)
+            ->assertUnprocessable()->assertJsonValidationErrors('scope_settings_version');
+        $service->submitPayment($debt, '20', $member, [...$input, 'idempotency_key' => (string) Str::uuid(), 'linked_settings_version' => 1]);
+        $this->assertSame(2, $debt->payments()->count());
+    }
+
+    public function test_contribution_review_and_submit_replay_wait_for_the_linked_personal_scope(): void
+    {
+        [$team, $owner, $member, $operation] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::PersonalOutflow));
+        $input = ['idempotency_key' => (string) Str::uuid(), 'personal_account_id' => $personal->account_id,
+            'personal_sub_category_id' => $personal->sub_category_id, 'amount' => '50', 'contributed_at' => '2026-07-06'];
+        $service = app(TeamContributionService::class);
+        $submitted = $service->submitFromPersonal($member, $team, $input);
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'contribution-personal-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $personal->finance_scope_id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $personal->finance_scope_id)->update(['active_change_id' => $run]);
+        foreach ([fn () => $service->confirm($owner, $team, $operation),
+            fn () => $service->reject($owner, $team, $operation, 'Not received'),
+            fn () => $service->submitFromPersonal($member, $team, $input)] as $write) {
+            try {
+                $write();
+                $this->fail('A linked contribution must wait while the personal scope is being converted.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+            $this->assertSame(FinanceOperationStatus::PendingConfirmation, $operation->fresh()->status);
+            $this->assertSame(FinanceOperationStatus::PendingConfirmation, $submitted->fresh()->status);
+        }
+    }
+
+    public function test_team_recorded_contribution_replay_waits_while_team_is_changing(): void
+    {
+        [$team, $owner, $member] = $this->pendingContribution();
+        $input = ['idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '40', 'contributed_at' => '2026-07-06'];
+        $service = app(TeamContributionService::class);
+        $recorded = $service->recordByTeam($owner, $team, $input);
+        $run = DB::table('migration_runs')->insertGetId(['run_key' => 'contribution-team-replay-fence-test', 'run_type' => 'timezone',
+            'status' => 'applying', 'rule_version' => '1', 'scope_id' => $team->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('finance_scopes')->where('id', $team->id)->update(['active_change_id' => $run]);
+        try {
+            $service->recordByTeam($owner, $team, $input);
+            $this->fail('Team contribution replay must wait while the team is being converted.');
+        } catch (ConflictHttpException $exception) {
+            $this->assertSame(409, $exception->getStatusCode());
+        }
+        $this->assertSame(FinanceOperationStatus::Confirmed, $recorded->fresh()->status);
+    }
+
+    public function test_contribution_replays_do_not_advance_scope_revisions(): void
+    {
+        [$team, $owner, $member, $existing] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
+        $scope = FinanceScope::findOrFail($personal->finance_scope_id);
+        $service = app(TeamContributionService::class);
+        $input = ['idempotency_key' => (string) Str::uuid(), 'personal_account_id' => $personal->account_id,
+            'personal_sub_category_id' => $personal->sub_category_id, 'amount' => '50', 'contributed_at' => '2026-07-06'];
+        $operation = $service->submitFromPersonal($member, $team, $input);
+        $teamRevision = (int) $team->fresh()->data_revision;
+        $personalRevision = (int) $scope->fresh()->data_revision;
+        $this->assertSame($operation->id, $service->submitFromPersonal($member, $team, $input)->id);
+        $this->assertSame($teamRevision, (int) $team->fresh()->data_revision);
+        $this->assertSame($personalRevision, (int) $scope->fresh()->data_revision);
+        $service->confirm($owner, $team, $operation);
+        $teamRevision = (int) $team->fresh()->data_revision;
+        $personalRevision = (int) $scope->fresh()->data_revision;
+        $service->confirm($owner, $team, $operation);
+        $this->assertSame($teamRevision, (int) $team->fresh()->data_revision);
+        $this->assertSame($personalRevision, (int) $scope->fresh()->data_revision);
+        $teamInput = ['idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '40', 'contributed_at' => '2026-07-06'];
+        $recorded = $service->recordByTeam($owner, $team, $teamInput);
+        $teamRevision = (int) $team->fresh()->data_revision;
+        $this->assertSame($recorded->id, $service->recordByTeam($owner, $team, $teamInput)->id);
+        $this->assertSame($teamRevision, (int) $team->fresh()->data_revision);
+    }
+
+    public function test_personal_contribution_uses_one_instant_in_both_scopes(): void
+    {
+        [$team, , $member, $existing] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
+        $team->update(['business_timezone' => 'America/Los_Angeles']);
+        FinanceScope::query()->findOrFail($personal->finance_scope_id)->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+        $operation = app(TeamContributionService::class)->submitFromPersonal($member, $team, [
+            'idempotency_key' => (string) Str::uuid(), 'personal_account_id' => $personal->account_id,
+            'personal_sub_category_id' => $personal->sub_category_id, 'amount' => '50', 'contributed_at' => '2026-12-17']);
+        $personalLeg = Transaction::findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::PersonalOutflow));
+        $teamLeg = Transaction::findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::TeamInflow));
+        $this->assertSame('2026-12-17', $personalLeg->transaction_date->toDateString());
+        $this->assertSame('2026-12-16', $teamLeg->transaction_date->toDateString());
+        $this->assertSame('2026-12-16', $operation->teamContribution->contributed_at->toDateString());
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'team_contribution',
+            'entity_id' => $operation->teamContribution->id, 'scope_id' => $team->id, 'field_key' => 'contributed_at',
+            'instant_utc' => '2026-12-16 17:00:00.000000', 'origin_zone' => 'Asia/Ho_Chi_Minh']);
+        foreach ([$personalLeg, $teamLeg] as $leg) {
+            $this->assertSame('2026-12-16 17:00:00.000000', $leg->transactionDateAnchor->getRawOriginal('instant_utc'));
+            $this->assertSame('Asia/Ho_Chi_Minh', $leg->transactionDateAnchor->origin_zone);
+        }
+        $this->assertSame('2026-12-16 17:00:00', $operation->occurred_at->format('Y-m-d H:i:s'));
+        $this->actingAs($member)->get('/personal/finance/contributions')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('contributions.data.0.id', $operation->id)
+            ->where('contributions.data.0.contributed_at', '2026-12-17'));
+    }
+
+    public function test_personal_list_projects_team_recorded_contribution_even_without_a_personal_leg(): void
+    {
+        [$team, $owner, $member, $existing] = $this->pendingContribution();
+        $personal = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
+        $team->update(['business_timezone' => 'Asia/Ho_Chi_Minh']);
+        FinanceScope::query()->findOrFail($personal->finance_scope_id)->update(['business_timezone' => 'America/Los_Angeles']);
+        $operation = app(TeamContributionService::class)->recordByTeam($owner, $team, [
+            'idempotency_key' => (string) Str::uuid(), 'contributor_user_id' => $member->id,
+            'amount' => '40', 'contributed_at' => '2026-12-17']);
+        $this->assertCount(1, $operation->transactionLinks);
+        $this->actingAs($member)->get('/personal/finance/contributions')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('contributions.data.0.id', $operation->id)
+            ->where('contributions.data.0.contributed_at', '2026-12-16'));
+    }
+
     public function test_review_blocks_inconsistent_personal_leg_for_both_decisions(): void
     {
         [$team, $owner, , $operation] = $this->pendingContribution();
@@ -114,6 +409,10 @@ class TeamContributionConfirmationTest extends TestCase
         $this->assertCount(1, $first->transactionLinks);
         $this->assertSame(FinanceOperationTransactionRole::TeamInflow, $first->transactionLinks->sole()->role);
         $this->assertSame('settled', $first->transactionLinks->sole()->transaction->status);
+        $this->assertSame('2026-07-05 17:00:00', $first->occurred_at->format('Y-m-d H:i:s'));
+        $this->assertDatabaseHas('scope_time_anchors', ['entity_type' => 'team_contribution',
+            'entity_id' => $first->teamContribution->id, 'field_key' => 'contributed_at',
+            'instant_utc' => '2026-07-05 17:00:00.000000']);
         try {
             $service->recordByTeam($owner, $team, [...$input, 'note' => 'Different cash note']);
             $this->fail('A replay with a changed note must conflict.');
@@ -128,7 +427,7 @@ class TeamContributionConfirmationTest extends TestCase
         $personal = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::PersonalOutflow));
         $teamInflow = Transaction::findOrFail($this->transactionId($existing, FinanceOperationTransactionRole::TeamInflow));
         $expenseLeaf = $this->subCategory($team, 'expense');
-        $expense = Transaction::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+        $expense = \Tests\Support\LegacyCurrencyFixture::transaction(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'account_id' => $teamInflow->account_id, 'sub_category_id' => $expenseLeaf->id,
             'type' => 'expense', 'status' => 'settled', 'name' => 'Debt source', 'amount' => '100', 'transaction_date' => '2026-07-01']);
         $batch = TeamSettlementBatch::create(['finance_scope_id' => $team->id, 'period_start' => '2026-07-01',
@@ -450,7 +749,8 @@ class TeamContributionConfirmationTest extends TestCase
     {
         [$team, $owner, $member, $operation] = $this->pendingContribution();
         $personalTransaction = Transaction::query()->findOrFail($this->transactionId($operation, FinanceOperationTransactionRole::PersonalOutflow));
-        Account::create(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
+        $team->update(['currency_code' => null]); // Legacy mixed-currency data.
+        \Tests\Support\LegacyCurrencyFixture::account(['created_by_user_id' => $owner->id, 'finance_scope_id' => $team->id,
             'name' => 'Wrong USD', 'currency' => 'USD', 'opening_balance' => '0', 'is_active' => true]);
         $before = Transaction::query()->whereIn('finance_scope_id', [$team->id, $personalTransaction->finance_scope_id])->count();
         $key = (string) Str::uuid();

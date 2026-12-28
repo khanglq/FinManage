@@ -16,6 +16,62 @@ class OrganizationWorkspaceTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_portfolio_shows_only_authorized_project_financial_summary(): void
+    {
+        $user = $this->authorizeAsAdmin(User::factory()->create(['status' => 'active']));
+        $organization = app(DefaultOrganizationScopeService::class)->getOrCreate();
+        $this->grantDefaultOrganization($user, $organization);
+        $project = \Tests\Support\ProjectFixture::create(['created_by_user_id' => $user->id, 'name' => 'Portfolio finance', 'code' => 'PORTFOLIO-FINANCE']);
+        FinanceScopeMember::create(['finance_scope_id' => $project->finance_scope_id, 'user_id' => $user->id, 'status' => 'active']);
+        $role = \App\Models\Role::create(['finance_scope_id' => $project->finance_scope_id, 'project_id' => $project->id,
+            'name' => 'portfolio-project-role', 'guard_name' => 'web']);
+        app(\App\Contracts\Auth\PermissionProvider::class)->assignRole($user, $project->financeScope, $role->id);
+        $account = \App\Models\Account::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $project->finance_scope_id,
+            'project_id' => $project->id, 'name' => 'Portfolio wallet', 'currency' => 'VND', 'opening_balance' => '0']);
+        foreach (['allowed', 'hidden'] as $name) {
+            $category = \App\Models\Category::create(['finance_scope_id' => $project->finance_scope_id, 'project_id' => $project->id,
+                'name' => $name, 'type' => 'expense']);
+            $leaf = \App\Models\SubCategory::create(['finance_scope_id' => $project->finance_scope_id, 'project_id' => $project->id,
+                'category_id' => $category->id, 'name' => $name.' leaf', 'depth' => 1, 'path' => '/pending/']);
+            $leaf->update(['path' => '/'.$leaf->id.'/']);
+            if ($name === 'allowed') {
+                $allowed = $leaf;
+                \App\Models\RoleCategoryPermission::create(['role_id' => $role->id, 'sub_category_id' => $leaf->id]);
+            }
+            \App\Models\Transaction::create(['created_by_user_id' => $user->id, 'finance_scope_id' => $project->finance_scope_id,
+                'project_id' => $project->id, 'account_id' => $account->id, 'sub_category_id' => $leaf->id,
+                'type' => 'expense', 'status' => 'settled', 'name' => $name, 'amount' => $name === 'allowed' ? '40' : '999',
+                'transaction_date' => '2026-07-01']);
+        }
+        $url = '/organizations/'.$organization->code.'/projects';
+        $this->actingAs($user)->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('projects.0.finance', null));
+        $role->givePermissionTo('reports.categories.view');
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+        $this->actingAs($user->fresh())->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('projects.0.finance.currency', 'VND')->where('projects.0.finance.income', '0.000')
+            ->where('projects.0.finance.expense', '40.000')->where('projects.0.finance.net', '-40.000')
+            ->where('projects.0.coverage.total', 1)->where('projects.0.coverage.mapped', 0));
+        $targetCategory = \App\Models\Category::create(['finance_scope_id' => $organization->id, 'name' => 'Target', 'type' => 'expense']);
+        $target = \App\Models\SubCategory::create(['finance_scope_id' => $organization->id, 'category_id' => $targetCategory->id,
+            'name' => 'Target leaf', 'depth' => 1, 'path' => '/pending/']);
+        $target->update(['path' => '/'.$target->id.'/']);
+        $mapping = \App\Models\FinanceCategoryMapping::create(['source_sub_category_id' => $allowed->id,
+            'target_scope_id' => $organization->id, 'target_sub_category_id' => $target->id, 'mapping_type' => 'default',
+            'allocation_percent' => 100, 'priority' => 0, 'effective_from' => '2000-01-01', 'created_by_user_id' => $user->id]);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('projects.0.coverage.mapped', 1));
+        $mapping->update(['effective_to' => '2001-01-01']);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('projects.0.coverage.mapped', 0));
+        \Illuminate\Support\Facades\DB::table('transactions')->where('finance_scope_id', $project->finance_scope_id)
+            ->where('sub_category_id', $allowed->id)->update(['currency_snapshot' => null]);
+        \Illuminate\Support\Facades\DB::table('accounts')->where('id', $account->id)->update(['currency' => null]);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('projects.0.finance', null));
+        $role->revokePermissionTo('reports.categories.view');
+        app(\Spatie\Permission\PermissionRegistrar::class)->forgetCachedPermissions();
+        $this->actingAs($user->fresh())->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('projects.0.finance', null)->where('projects.0.coverage', null));
+    }
+
     public function test_system_admin_without_organization_membership_cannot_view_its_portfolio(): void
     {
         $this->seed(\Database\Seeders\PermissionSeeder::class);

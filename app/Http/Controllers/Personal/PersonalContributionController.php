@@ -16,6 +16,9 @@ use App\Models\TeamContribution;
 use App\Services\Finance\TransactionCurrencyReader;
 use App\Services\Teams\TeamContributionService;
 use App\Services\Teams\TeamContributionSettingService;
+use App\Services\Scopes\BusinessTimezone;
+use App\Services\Scopes\LocalDateAnchor;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -33,17 +36,39 @@ class PersonalContributionController extends Controller
 
     public function index(Request $request): Response
     {
+        return $this->personalReadSnapshot($request,
+            fn (FinanceScope $scope): Response => $this->listing($request, $scope),
+            visibleLinkedScopeIds: fn (): array => $this->visibleTeamIds($request));
+    }
+
+    private function visibleTeamIds(Request $request): array
+    {
         $user = $request->user();
-        $personalScope = $this->personalScope($request);
-        $teams = FinanceScopeMember::query()
-            ->where('user_id', $user->id)
-            ->where('status', 'active')
-            ->with('financeScope')
-            ->get()
-            ->pluck('financeScope')
-            ->filter(fn (?FinanceScope $team): bool => $team !== null
-                && (string) $team->status === 'active'
-                && $this->permissions->canInScope($user, $team, 'teams.contributions.create'))
+        $eligible = $this->eligibleTeams($request)->pluck('id');
+        return $eligible->merge(TeamContribution::query()->where('contributor_user_id', $user->id)
+            ->pluck('finance_scope_id'))->unique()->values()->all();
+    }
+
+    private function eligibleTeams(Request $request): \Illuminate\Support\Collection
+    {
+        $user = $request->user();
+        return FinanceScopeMember::query()->where('user_id', $user->id)->where('status', 'active')->orderBy('finance_scope_id')
+            ->with('financeScope')->get()->pluck('financeScope')
+            ->filter(function (?FinanceScope $team) use ($user): bool {
+                if (! $team || (string) $team->status !== 'active'
+                    || ! $this->permissions->canInScope($user, $team, 'teams.contributions.create')) return false;
+                $active = FinanceScopeMember::query()->where('finance_scope_id', $team->id)
+                    ->where('user_id', $user->id)->where('status', 'active')->lockForUpdate()->exists();
+
+                return $active && app(\App\Infrastructure\Auth\ScopedPermissionReadLock::class)
+                    ->allows($user, $team, 'teams.contributions.create');
+            })->values();
+    }
+
+    private function listing(Request $request, FinanceScope $personalScope): Response
+    {
+        $user = $request->user();
+        $teams = $this->eligibleTeams($request)
             ->map(function (FinanceScope $team) use ($user): array {
                 $configured = $this->settings->readyForContribution($team);
                 $hasReviewer = $configured && $this->settings->hasIndependentReviewer($team, $user);
@@ -51,6 +76,7 @@ class PersonalContributionController extends Controller
                 return [
                     'id' => $team->id,
                     'name' => $team->name,
+                    'settings_version' => (int) $team->settings_version,
                     'is_ready' => $configured && $hasReviewer,
                     'needs_setup' => ! $configured,
                     'missing_reviewer' => $configured && ! $hasReviewer,
@@ -60,7 +86,7 @@ class PersonalContributionController extends Controller
 
         $items = TeamContribution::query()
             ->where('contributor_user_id', $user->id)
-            ->with(['operation.transactionLinks.transaction.account', 'team:id,name'])
+            ->with(['operation.transactionLinks.transaction.account', 'team:id,name,business_timezone,metadata', 'contributedAtAnchor'])
             ->latest('contributed_at')
             ->latest('id')
             ->paginate(15)
@@ -71,11 +97,13 @@ class PersonalContributionController extends Controller
                     'id' => $contribution->team?->id,
                     'name' => $contribution->team?->name,
                 ],
-                'amount' => $contribution->amount,
+                'amount' => $contribution->entry_mode === TeamContributionEntryMode::MemberPersonal
+                    ? $this->contributionTransaction($contribution)?->amount
+                    : $contribution->amount,
                 'currency' => $this->contributionCurrency($contribution),
                 'entry_mode' => $contribution->entry_mode->value,
                 'status' => $contribution->operation->status->value,
-                'contributed_at' => $contribution->contributed_at?->toDateString(),
+                'contributed_at' => $this->contributionDateInPersonalScope($contribution, $personalScope),
                 'rejection_reason' => $contribution->operation->rejection_reason,
             ]);
 
@@ -97,14 +125,47 @@ class PersonalContributionController extends Controller
         ]);
     }
 
+    private function contributionDateInPersonalScope(TeamContribution $contribution, FinanceScope $personalScope): string
+    {
+        $zone = $personalScope->business_timezone;
+        if (! is_string($zone) || ! app(BusinessTimezone::class)->valid($zone)) {
+            abort(409, __('lang.business_timezone_unknown'));
+        }
+        $anchor = $contribution->contributedAtAnchor;
+        if ($anchor) {
+            abort_unless((int) $anchor->scope_id === (int) $contribution->finance_scope_id, 409);
+            $instant = CarbonImmutable::parse($anchor->instant_utc, 'UTC');
+        } else {
+            $team = $contribution->team;
+            if (! $team || ! app(BusinessTimezone::class)->hasVerifiedLegacySource($team) || ! $contribution->contributed_at) {
+                abort(409, __('lang.business_timezone_unknown'));
+            }
+            try {
+                $instant = CarbonImmutable::instance(LocalDateAnchor::fromDate(
+                    $contribution->contributed_at->toDateString(), $team->business_timezone,
+                )->utc());
+            } catch (\InvalidArgumentException) {
+                abort(409, __('lang.business_timezone_unknown'));
+            }
+        }
+
+        return $instant->setTimezone($zone)->toDateString();
+    }
+
     private function contributionCurrency(TeamContribution $contribution): string
+    {
+        $transaction = $this->contributionTransaction($contribution);
+
+        return $transaction ? (strtoupper(trim((string) app(TransactionCurrencyReader::class)->resolve($transaction))) ?: 'UNKNOWN') : 'UNKNOWN';
+    }
+
+    private function contributionTransaction(TeamContribution $contribution): ?\App\Models\Transaction
     {
         $role = $contribution->entry_mode === TeamContributionEntryMode::MemberPersonal
             ? FinanceOperationTransactionRole::PersonalOutflow
             : FinanceOperationTransactionRole::TeamInflow;
-        $transaction = $contribution->operation?->transactionLinks->firstWhere('role', $role)?->transaction;
 
-        return $transaction ? (strtoupper(trim((string) app(TransactionCurrencyReader::class)->resolve($transaction))) ?: 'UNKNOWN') : 'UNKNOWN';
+        return $contribution->operation?->transactionLinks->firstWhere('role', $role)?->transaction;
     }
 
     public function store(StorePersonalContributionRequest $request): RedirectResponse

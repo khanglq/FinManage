@@ -19,6 +19,30 @@ use Inertia\Response;
 
 final class OrganizationGoalController extends Controller
 {
+    public function dateResolution(Request $request, FinanceScope $organization): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate(['date' => ['required', 'date_format:Y-m-d'], 'time' => ['required', 'date_format:H:i:s'],
+            'scope_settings_version' => ['required', 'integer', 'min:0']]);
+        return $this->write($request, $organization, 'goals.view', function (FinanceScope $scope) use ($data) {
+            return app(\App\Services\Scopes\ScopeWriteFence::class)->run([(int) $scope->id], function () use ($scope, $data) {
+                app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $data['scope_settings_version']);
+                try {
+                    $zone = (string) $scope->business_timezone;
+                    $midnights = \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, '00:00:00');
+                    if (count($midnights) > 1 && $data['time'] !== '00:00:00') {
+                        throw \Illuminate\Validation\ValidationException::withMessages(['time' => __('lang.scope_date_choice_repeated_time')]);
+                    }
+                    return response()->json(['timezone' => $zone,
+                        'date_exists' => \App\Services\Scopes\LocalDateAnchor::dateHasInstants($data['date'], $zone),
+                        'midnight_candidates' => $midnights,
+                        'candidates' => \App\Services\Scopes\LocalDateAnchor::candidates($data['date'], $zone, $data['time'])]);
+                } catch (\InvalidArgumentException) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['date' => __('lang.business_timezone_unknown')]);
+                }
+            }, didWrite: static fn (): bool => false);
+        });
+    }
+
     public function index(Request $request, FinanceScope $organization): Response
     {
         $member = FinanceScopeMember::where('finance_scope_id', $organization->id)->where('user_id', $request->user()->id)->where('status', 'active')->exists();
@@ -44,10 +68,12 @@ final class OrganizationGoalController extends Controller
     public function store(Request $request, FinanceScope $organization): RedirectResponse
     {
         $this->write($request, $organization, 'goals.create', function (FinanceScope $scope) use ($request): void {
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $request->input('scope_settings_version'));
             $data = $this->validatedData($request, $scope);
             $this->validateAccount($scope, $data['account_id'] ?? null);
-            Goal::create([...$data, 'created_by_user_id' => $request->user()->id, 'finance_scope_id' => $scope->id,
+            $goal = new Goal([...$data, 'created_by_user_id' => $request->user()->id, 'finance_scope_id' => $scope->id,
                 'project_id' => null, 'deposit_amount' => $data['deposit_amount'] ?? 0, 'status' => 'active']);
+            $goal->chooseDateResolutions($data['date_resolutions'] ?? [])->save();
         });
         return back()->with('success', __('lang.goal_created'));
     }
@@ -56,9 +82,10 @@ final class OrganizationGoalController extends Controller
     {
         $this->write($request, $organization, 'goals.update', function (FinanceScope $scope) use ($request, $goal): void {
             $goal = $this->lockedGoal($scope, $goal);
+            app(\App\Services\Scopes\ScopeSettingsVersionGuard::class)->assertCurrent((int) $scope->id, $request->input('scope_settings_version'));
             $data = $this->validatedData($request, $scope);
             $this->validateAccount($scope, $data['account_id'] ?? null, $goal);
-            $goal->update($goal->attributesForEdit($data));
+            $goal->chooseDateResolutions($data['date_resolutions'] ?? [])->update($goal->attributesForEdit($data));
         });
         return back()->with('success', __('lang.goal_updated'));
     }
@@ -68,8 +95,13 @@ final class OrganizationGoalController extends Controller
         $history = $this->write($request, $organization, 'goals.deposit', function (FinanceScope $scope) use ($request, $goal, $deposit) {
             $goal = $this->lockedGoal($scope, $goal);
             $data = $request->validate(['amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'],
-                'recorded_on' => ['required', 'date_format:Y-m-d'], 'idempotency_key' => ['required', 'string', 'max:100']]);
-            return $deposit->handle($goal, $request->user(), (string) $data['amount'], $data['recorded_on'], $data['idempotency_key']);
+                'recorded_on' => ['required', 'date_format:Y-m-d'], 'idempotency_key' => ['required', 'string', 'max:100'],
+                'date_resolutions' => ['sometimes', 'array:recorded_on'],
+                'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+                'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+                'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399']]);
+            return $deposit->handle($goal, $request->user(), (string) $data['amount'], $data['recorded_on'], $data['idempotency_key'],
+                $request->input('scope_settings_version'), true, $data['date_resolutions'] ?? []);
         });
         return back()->with('success', __('lang.goal_deposit_added'))->with('goal_progress_id', $history->id);
     }
@@ -100,6 +132,10 @@ final class OrganizationGoalController extends Controller
             'name' => ['required', 'string', 'max:255'], 'opening_amount' => ['required', 'numeric', 'min:0', 'decimal:0,3'],
             'target_amount' => ['required', 'numeric', 'gt:0', 'decimal:0,3'], 'deposit_amount' => ['nullable', 'numeric', 'min:0', 'decimal:0,3'],
             'target_date' => ['nullable', 'date'], 'status' => ['sometimes', Rule::in(['active', 'completed', 'archived'])],
+            'date_resolutions' => ['sometimes', 'array:target_date'],
+            'date_resolutions.*' => ['required', 'array:time,offset_seconds', 'required_array_keys:time,offset_seconds'],
+            'date_resolutions.*.time' => ['required', 'date_format:H:i:s'],
+            'date_resolutions.*.offset_seconds' => ['required', 'integer', 'between:-86399,86399'],
             'description' => ['nullable', 'string']]);
     }
 

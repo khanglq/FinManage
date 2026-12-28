@@ -3,6 +3,7 @@ import { useForm } from '@inertiajs/vue3';
 import AuthenticatedLayout from '../../Layouts/AuthenticatedLayout.vue';
 import ContentCard from '../../Components/Ui/ContentCard.vue';
 import FormField from '../../Components/Form/FormField.vue';
+import ScopeTimezoneSettings from '../../Components/Scope/ScopeTimezoneSettings.vue';
 import { useI18nText } from '../../i18n';
 
 const props = defineProps({
@@ -27,6 +28,7 @@ function save() {
 <template>
     <AuthenticatedLayout :title="t('project_settings')" :subtitle="project.name">
         <ContentCard :title="t('project_settings')">
+            <ScopeTimezoneSettings />
             <p class="text-muted">{{ t('project_settings_lifecycle_help') }}</p>
             <div v-if="!can_edit" class="alert alert-info" role="status">{{ t('project_settings_parent_read_only') }}</div>
             <div v-if="form.errors.version" class="alert alert-danger" role="alert">{{ form.errors.version }}</div>

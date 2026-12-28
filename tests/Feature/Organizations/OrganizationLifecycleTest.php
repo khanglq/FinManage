@@ -34,6 +34,18 @@ class OrganizationLifecycleTest extends TestCase
         config(['finmanage.organization_lifecycle_enabled' => true]);
     }
 
+    public function test_timezone_owner_can_open_scope_settings_when_lifecycle_is_disabled(): void
+    {
+        config(['finmanage.organization_lifecycle_enabled' => false, 'finmanage.timezone_change_enabled' => true]);
+        $this->seed(PermissionSeeder::class);
+        $owner = User::factory()->create(['status' => 'active']);
+        $org = app(OrganizationScopeService::class)->create($owner, ['name' => 'Timezone settings', 'code' => 'TZ-SETTINGS']);
+        $this->actingAs($owner)->get("/organizations/{$org->code}/settings")->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('activeScope.timezoneChangeAvailable', true)
+                ->where('lifecycleEnabled', false));
+        $this->patchJson("/organizations/{$org->code}/settings", [])->assertNotFound();
+    }
+
     public function test_archived_organization_has_read_only_entry_for_limited_readers(): void
     {
         $this->seed(PermissionSeeder::class);

@@ -103,6 +103,49 @@ class HandleInertiaRequests extends Middleware
             $activeTeam,
             $currentAuthorization,
         );
+        $businessScope = match ($activeScope['kind']) {
+            'personal' => $personalScope,
+            'organization' => $activeOrganization,
+            'project' => $activeProject?->financeScope,
+            'team' => $activeTeam,
+            default => null,
+        };
+        $currencySettings = $request->routeIs('personal.finance.settings', 'organizations.settings.index',
+            'teams.settings.index', 'projects.settings.index');
+        $currencyOptions = $currencySettings || $request->routeIs('organizations.create', 'teams.index', 'projects.index')
+            ? app(\App\Services\Finance\CurrencyCatalog::class)->options()
+            : null;
+        if ($businessScope) {
+            $activeScope['businessTimezone'] = $businessScope->business_timezone;
+            $activeScope['timezoneChangeAvailable'] = false;
+            $activeScope['currencyChangeAvailable'] = false;
+            $timezoneEnabled = config('finmanage.timezone_change_enabled', false);
+            if (($timezoneEnabled || ($currencySettings && $currencyOptions)) && $user
+                && (int) $businessScope->owner_user_id === (int) $user->id) {
+                try {
+                    app(\App\Services\Scopes\TimezoneChangePreview::class)->assertAuthorized($businessScope, $user);
+                    $activeScope['timezoneChangeAvailable'] = $timezoneEnabled;
+                    $activeScope['currencyChangeAvailable'] = $currencySettings && $currencyOptions !== null
+                        && ($activeScope['writable'] ?? true);
+                } catch (\Illuminate\Auth\Access\AuthorizationException) {
+                    // The server rechecks authorization on preview and confirmation.
+                }
+            }
+            $activeScope['currency'] = $businessScope->currency_code;
+            if ($currencySettings) {
+                if ($activeScope['currencyChangeAvailable']) {
+                    $activeScope['currencyConversionRequired'] = ! app(\App\Services\Scopes\ScopeCurrencySettings::class)->isEmpty($businessScope);
+                    $activeScope['currencyConversionAvailable'] = (bool) config('finmanage.currency_change_enabled', false);
+                }
+            }
+            $activeScope['settingsVersion'] = (int) $businessScope->settings_version;
+            try {
+                $activeScope['businessToday'] = app(\App\Services\Scopes\BusinessClock::class)
+                    ->today($businessScope->business_timezone);
+            } catch (\InvalidArgumentException) {
+                $activeScope['businessToday'] = null;
+            }
+        }
         $availableScopes = $this->availableScopesPayload(
             $personalScope,
             $activeScope,
@@ -116,6 +159,7 @@ class HandleInertiaRequests extends Middleware
         return [
             ...parent::share($request),
             'activeScope' => $activeScope,
+            'scopeCurrencyOptions' => $currencyOptions,
             'organizationTransactionsEnabled' => $activeOrganization !== null,
             'availableScopes' => $availableScopes,
             'auth' => [
@@ -180,6 +224,7 @@ class HandleInertiaRequests extends Middleware
                 'currency' => $application['currency'] ?? config('finmanage.currency', 'VND'),
                 'amount_decimals' => (int) ($application['amount_decimals'] ?? config('finmanage.amount_decimals', 3)),
                 'date_format' => $application['date_format'] ?? 'Y-m-d',
+                'businessTimezone' => config('finmanage.business_timezone_default'),
                 'language' => $language,
             ],
             'translations' => trans('lang'),
@@ -258,6 +303,10 @@ class HandleInertiaRequests extends Middleware
                 'id' => $activeTeam->id,
                 'code' => $activeTeam->code,
                 'name' => $activeTeam->name,
+                'writable' => $activeTeam->status === 'active',
+                'isOwner' => config('finmanage.team_lifecycle_enabled', false) && $request->user()?->status === 'active'
+                    && (int) $activeTeam->owner_user_id === (int) $request->user()?->id
+                    && $activeTeam->members()->where('user_id', $request->user()?->id)->where('status', 'active')->exists(),
                 'parent' => null,
                 'roleLabel' => $authorization['roles'][0] ?? null,
                 'capabilities' => $authorization['permissions'],
