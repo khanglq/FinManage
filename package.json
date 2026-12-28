@@ -6,6 +6,7 @@
     "type": "module",
     "scripts": {
         "build": "vite build",
+        "build:oss": "node tools/build-oss-frontend.mjs",
         "dev": "vite",
         "test:e2e": "playwright test"
     },
